@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "codex": {
+      "command": "python3",
+      "args": ["${PLUGIN_ROOT}/bin/codex_server.py"],
+      "env": {
+        "CODEX_APP_HTML": "${PLUGIN_ROOT}/app/history.html",
+        "CODEX_AGENT_DATA": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}
