@@ -1,13 +1,22 @@
-# Security Policy / 安全政策
+# Contributing / 参与贡献
 
-## Reporting / 报告问题
+Thanks for helping improve Codex Agent for Antigravity. / 感谢你帮助改进本插件。
 
-Please do not publish unpatched vulnerabilities or real credentials in public issues. Open a private GitHub security advisory if available, or contact the repository owner privately. Include a minimal reproduction and affected version, with secrets removed.
+## Current scope / 当前支持范围
 
-请勿在公开 issue 中披露尚未修复的漏洞或真实凭据。若可用，请通过 GitHub 私密安全公告联系；也可私下联系仓库维护者。报告中请提供最小复现和受影响版本，并移除所有秘密信息。
+- The supported runtime is macOS. Windows support is planned, but process management and filesystem behavior must be designed and tested before claiming support.
+- Keep task execution read-only by default. Any write path must require explicit authorization and use an isolated Git worktree.
+- Never add credentials, local session transcripts, task databases, or private project data.
 
-## Security boundaries / 安全边界
+- 当前运行环境仅支持 macOS。Windows 支持尚在计划中；在宣称支持前，必须设计并测试进程管理与文件系统行为。
+- 默认保持只读执行。任何写入路径都必须要求明确授权，并使用隔离的 Git worktree。
+- 不要提交凭据、本机会话记录、任务数据库或私人项目数据。
 
-The plugin stores task metadata locally and invokes the user's local Codex CLI. Never commit local databases, session transcripts, tokens, or project data. Read-only is the default; authorized writes run in a detached worktree. Cleanup is explicit and preview-first.
+## Before submitting / 提交前检查
 
-插件在本地存储任务元数据并调用用户本机的 Codex CLI。请勿提交本地数据库、会话记录、令牌或项目数据。默认只读；经授权的写入在独立 worktree 中运行；清理必须显式确认且先预览。
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m py_compile bin/codex_server.py bin/job_manager.py bin/operations.py
+```
+
+Describe the behavior change, safety implications, and tests in your pull request. / 请在 Pull Request 中说明行为变化、安全影响和测试结果。
