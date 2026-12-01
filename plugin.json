@@ -1,8 +1,8 @@
 {
   "name": "codex-agent",
   "displayName": "Codex Agent",
-  "description": "Delegate local Codex CLI tasks, run read-only reviews, and browse session history by source conversation. / 派发本地 Codex CLI 任务、执行只读审查，并按来源对话浏览会话历史。",
-  "version": "0.5.0",
+  "description": "将本机 Codex CLI 接入 Antigravity，按任务范围安全委派并行工作、管理上下文与会话续接，并查看执行结果。\nConnect the local Codex CLI to Antigravity to delegate scoped parallel work, manage context and session continuation, and review results.",
+  "version": "0.6.2",
   "repository": "https://github.com/zmei123/codex-agent-antigravity",
   "suggestedPrompts": [
     "让 Codex 帮我审查当前项目的最近一次改动",
