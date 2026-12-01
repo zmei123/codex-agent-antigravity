@@ -4,7 +4,7 @@
 
 **当前只支持 macOS。Windows 版本计划后续推出。**
 
-这是一个让 Antigravity 调用你本机 Codex CLI 的插件。你可以把代码任务交给 Codex，在侧栏查看任务结果和会话记录。
+这是 Antigravity 的本地 Codex CLI 插件。把代码任务交给 Codex 后，可以在侧栏查看任务、结果和会话记录。多步骤工作流会为子任务整理独立上下文、保存进度，并在相关后续任务中续接 Codex 会话；不会把整段主对话复制给每个子代理。
 
 ### 功能
 
@@ -37,7 +37,11 @@ git clone https://github.com/zmei123/codex-agent-antigravity.git \
 - 批量任务应彼此独立；不同 Codex worker 不会互相交流。
 - 可按批次 ID 查看整批状态，按任务 ID 查看具体结果。
 - 侧栏是只读历史记录，没有聊天输入框。滚到列表底部后继续下拉，可每次加载 20 条，最多显示 100 条；搜索会查询全部委派历史。
-- 全局模型、推理强度和并发数可在侧栏设置。
+- 全局模型、推理强度、并发数和每个子代理的上下文字符上限可在侧栏设置。上下文上限有 128K、256K、512K、1M 四档，默认 256K。
+- 多步骤任务可用 `codex_workflow_create` 创建，用 `codex_workflow_read/update` 管理状态。子任务各自获得相关上下文，进度、Codex session ID 和结构化结果会保存下来；不会把整段主对话复制给每个子代理。
+- 传入相同 `workflow_id`、稳定的 `logical_task_id`、项目和权限配置时，后续任务会尝试续接原 Codex 会话。会话不可用或达到长度阈值时，系统会带上保存的摘要开启新会话；不会删除原始 Codex 记录。
+- 更新 workflow 时要使用最新 `revision`；过期更新会被拒绝。互相矛盾的事实或决策会标为待核实。
+- 每个子代理的上下文预算默认是 256K 字符，可在侧栏选择 128K、256K、512K 或 1M 字符。
 
 ### 兼容性
 
@@ -57,7 +61,7 @@ python3 -m unittest discover -s tests -v
 
 **macOS only for now. Windows support is planned for a future release.**
 
-This plugin lets Antigravity use the Codex CLI installed on your Mac. Delegate coding tasks to Codex, then review task results and session history in the sidebar.
+This is a local Codex CLI plugin for Antigravity. Delegate coding work to Codex, then review tasks, results, and session history in the sidebar. For multi-step workflows, it prepares a separate context for each subtask, saves progress, and continues related Codex sessions when possible. It does not copy the full parent conversation to every worker.
 
 ### Features
 
@@ -67,6 +71,10 @@ This plugin lets Antigravity use the Codex CLI installed on your Mac. Delegate c
 - Retry eligible failed tasks manually. Retries are never automatic.
 - Write tasks require explicit authorization and run in a separate Git worktree. Changes are never auto-merged.
 - Cleanup is preview-first; user sessions and unmerged changes are not automatically deleted.
+- Create a workflow record with `codex_workflow_create`, then manage it with `codex_workflow_read/update`. Each subtask gets relevant context; progress, Codex session IDs, and structured results are saved without copying the full parent conversation to every worker.
+- Related follow-up work can continue a Codex session when the workflow, logical task, project, and permissions match. If a session is unavailable or reaches its size threshold, the task starts a new session with a saved summary. Original Codex records are kept.
+- Workflow updates use the latest `revision`. Conflicting facts or decisions are marked for verification.
+- Each sub-agent has a 256K-character context budget by default. Choose 128K, 256K, 512K, or 1M in the sidebar.
 
 ### Installation
 
