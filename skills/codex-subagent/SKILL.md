@@ -17,7 +17,7 @@ Codex is an external peer launched through local `codex exec`, not an Antigravit
 - Use `codex_workflow_create/read/update` for durable parent-task state. Pass `workflow_id`, stable `logical_task_id`, and a concise per-task `context` to `codex_run` or `codex_run_batch`; native `codex_review` does not accept context packages. Same-workflow/same-logical-task follow-ups resume the saved session, while unrelated task IDs start fresh.
 - `codex_diagnose(cwd?)`: inspect local CLI/login signals, project readability, DB health, queue depth and concurrency without a model request.
 - `codex_cleanup_preview(task_id)`: preview cleanup candidates. In the Codex panel, removal requires explicit confirmation. Never force-remove or automatically clean a worktree.
-- `codex_workflow_create(title?, goal, acceptance_criteria?, constraints?, project_instructions?, relevant_files?, confirmed_facts?, decisions?, open_questions?)`, `codex_workflow_read(workflow_id)`, `codex_workflow_update(workflow_id, expected_revision, patch)`: create/read revisioned parent-task state and update it without losing concurrent changes.
+- `codex_workflow_create(title?, goal, acceptance_criteria?, constraints?, project_instructions?, relevant_files?, confirmed_facts?, decisions?, open_questions?)`, `codex_workflow_read(workflow_id)`, `codex_workflow_update(workflow_id, expected_revision, patch)`: create/read revisioned parent-task state and update it without losing concurrent changes. Add only relevant, verified context; never paste the full parent conversation.
 
 ## Dispatch policy
 
