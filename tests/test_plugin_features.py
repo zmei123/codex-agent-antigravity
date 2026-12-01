@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import sys
@@ -18,12 +19,16 @@ os.environ['CODEX_AGENT_DATA'] = _SERVER_TEMP.name
 import codex_server
 
 
+
 class PluginFeatureTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.data = Path(self.temp.name)
         worker = self.data / 'noop-worker.py'
         worker.write_text('# isolated no-op worker\n')
+        self.project = self.data / 'project'
+        self.project.mkdir()
+        (self.project / 'AGENTS.md').write_text('Use pytest style; do not edit generated files.\n')
         self.launch_patch = patch('job_manager.subprocess.Popen')
         self.launch_patch.start()
         self.jobs = Jobs(
@@ -81,6 +86,22 @@ class PluginFeatureTests(unittest.TestCase):
         self.assertEqual(notice['tasks'][0]['summary'], 'All checks pass')
         self.assertEqual(notice['tasks'][1]['failure_category'], '登录或认证失败')
 
+    def test_budget_only_preference_update_preserves_model_and_effort(self):
+        self.jobs.save_global_preferences('test-model','low',4,256000)
+        saved=self.jobs.save_global_preferences(context_limit=512000)
+        self.assertEqual(saved['global_preference']['model'],'test-model')
+        self.assertEqual(saved['global_preference']['effort'],'low')
+        self.assertEqual(saved['global_preference']['context_limit'],512000)
+        with self.assertRaises(TaskError): self.jobs.save_global_preferences(context_limit=40000)
+
+    def test_budget_update_preserves_stale_model_and_explicit_empty_clears_defaults(self):
+        self.jobs.save_global_preferences('test-model','low',4,256000)
+        with patch.object(self.jobs, 'catalog', return_value={'models': [], 'default': None, 'effort': None}):
+            saved = self.jobs.save_global_preferences(context_limit=1000000)['global_preference']
+        self.assertEqual(saved, {'model':'test-model','effort':'low','max_parallel':4,'context_limit':1000000})
+        saved = self.jobs.save_global_preferences(model='', effort='')['global_preference']
+        self.assertEqual(saved, {'model':None,'effort':None,'max_parallel':4,'context_limit':1000000})
+
     def test_failure_category_distinguishes_worker_permission_and_timeout(self):
         self.assertEqual(self.jobs.failure_category('interrupted', 'worker exit'), '后台 worker 异常退出')
         self.assertEqual(self.jobs.failure_category('failed', 'permission denied'), '权限或沙箱限制')
@@ -91,7 +112,8 @@ class PluginFeatureTests(unittest.TestCase):
         legacy.mkdir()
         conn = sqlite3.connect(legacy / 'tasks.sqlite3')
         conn.executescript('''
-          CREATE TABLE global_preferences(id INTEGER PRIMARY KEY CHECK(id=1), model TEXT, effort TEXT);
+          CREATE TABLE global_preferences(id INTEGER PRIMARY KEY CHECK(id=1), model TEXT, effort TEXT, max_parallel INTEGER DEFAULT 4, context_limit INTEGER DEFAULT 12000);
+          INSERT INTO global_preferences(id,model,effort,max_parallel,context_limit) VALUES (1,'m','high',4,12000);
           CREATE TABLE tasks(id TEXT PRIMARY KEY,batch_id TEXT,title TEXT,project TEXT,cwd TEXT,source TEXT,status TEXT,
             progress TEXT,created REAL,started REAL,finished REAL,heartbeat REAL,session_id TEXT,source_session_id TEXT,
             forked_from TEXT,parent_conversation TEXT,parent_title TEXT,model TEXT,effort TEXT,actual_model TEXT,
@@ -104,15 +126,27 @@ class PluginFeatureTests(unittest.TestCase):
             cols = {row['name'] for row in conn.execute('PRAGMA table_info(tasks)')}
             pref_cols = {row['name'] for row in conn.execute('PRAGMA table_info(global_preferences)')}
             indexes = {row['name'] for row in conn.execute('PRAGMA index_list(tasks)')}
+            pref_row = dict(conn.execute('SELECT * FROM global_preferences WHERE id=1').fetchone())
+            tables = {row['name'] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertIn('retry_of', cols)
         self.assertIn('max_parallel', pref_cols)
+        self.assertIn('context_limit', pref_cols)
+        self.assertEqual(pref_row['model'],'m')
+        self.assertEqual(pref_row['effort'],'high')
+        self.assertEqual(pref_row['context_limit'],256000)
+        self.assertIn('workflows', tables)
         self.assertIn('idx_tasks_session_id', indexes)
         self.assertIn('idx_tasks_batch_id_created', indexes)
+        self.assertIn('workflow_id', cols)
+        self.assertIn('context_json', cols)
+        self.assertIn('result_json', cols)
+        with migrator.db() as migrated: migrated.execute('SELECT * FROM workflows')
 
     def test_error_detail_redacts_secrets(self):
         detail = self.jobs.safe_error_detail('API_KEY=secret-value authorization: Bearer token-value')
         self.assertNotIn('secret-value', detail)
         self.assertNotIn('token-value', detail)
+        self.assertNotIn('password-value', Jobs._clean_context_text('{\"API_KEY\":\"secret-value\",\"password\":\"password-value\"}'))
 
 
 class SidebarStaticTests(unittest.TestCase):
@@ -133,9 +167,24 @@ class SidebarStaticTests(unittest.TestCase):
         self.assertIn('taskFailureCategory', html)
         self.assertIn('codex_retry_task', html)
         self.assertIn('batch-items', html)
-        tool_names={tool['name'] for tool in codex_server.TOOLS}
+        self.assertIn('id="contextLimit"', html)
+        self.assertIn('id="globalPrefs" open', html)
+        self.assertIn('id="globalModel"',html)
+        self.assertIn('id="globalEffort"',html)
+        self.assertIn("renderGlobalPreferences(r.structuredContent)",html)
+        self.assertIn("$('globalModel').disabled = $('globalEffort').disabled = busy || !globalCfg?.models?.length",html)
+        self.assertIn('跟随 Codex 本机默认',html)
+        for tier in ('128K 字符','256K 字符','512K 字符','1M 字符'):
+            self.assertIn(tier,html)
+        tool_by_name={tool['name']:tool for tool in codex_server.TOOLS}
+        tool_names=set(tool_by_name)
         self.assertIn('codex_retry_task', tool_names)
+        self.assertTrue({'codex_workflow_create','codex_workflow_read','codex_workflow_update'} <= tool_names)
+        self.assertEqual(tool_by_name['app_save_global_preferences']['inputSchema']['properties']['context_limit']['enum'],[128000,256000,512000,1000000])
+        self.assertTrue((ROOT/'app'/'history.html').read_text().split('id="globalPrefs"',1)[1].split('>',1)[0].strip().endswith('open'))
+        self.assertIn('workflow_id', tool_by_name['codex_run_batch']['inputSchema']['properties'])
         self.assertNotIn('app_send', tool_names)
+
 
 
 class SessionIndexTests(unittest.TestCase):
@@ -149,6 +198,7 @@ class SessionIndexTests(unittest.TestCase):
         parse.assert_not_called()
         self.assertEqual(found['session-a'],files[0])
         self.assertEqual(found['session-b'],files[1])
+
 
 
 class SessionPaginationTests(unittest.TestCase):
@@ -175,6 +225,173 @@ class SessionPaginationTests(unittest.TestCase):
         self.assertEqual(page['sessions'][0]['parentConversationTitle'],'Conversation A')
         self.assertIn(page['sessions'][0]['taskStatus'],('done','failed'))
         self.assertEqual(page['next_offset'],2)
+
+
+
+class WorkflowContextTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(); self.data=Path(self.temp.name)
+        self.project=self.data/'repo'; self.project.mkdir()
+        (self.project/'AGENTS.md').write_text('Project rule: preserve public API.\n')
+        self.jobs=Jobs(self.data,
+            lambda:{'models':[{'slug':'m','efforts':['low','medium']}],'default':'m','effort':'low'},
+            lambda:'codex',lambda sid:str(self.project),lambda *_:{},worker_entry=None,
+            parent_context=lambda:{'id':'conversation-1','title':'Parent'})
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def insert_rows(self,rows):
+        with patch('job_manager.threading.Thread'):
+            return self.jobs._insert_and_launch(rows)
+
+    def test_workflow_revisioned_updates_and_conflicting_decisions(self):
+        created=self.jobs.create_workflow({'goal':'Refactor service','acceptance_criteria':['Tests pass'],
+            'constraints':['Keep API stable'],'decisions':[{'topic':'cache','text':'Use memory cache'}],
+            'confirmed_facts':[{'topic':'database','text':'SQLite is the current store'}]})
+        updated=self.jobs.update_workflow(created['workflow_id'],1,{'confirmed_facts_add':[{'topic':'database','text':'Store uses PostgreSQL'}],
+            'decisions_add':[{'topic':'cache','text':'Use Redis'}],
+            'subtasks_upsert':[{'logical_task_id':'review','title':'Review API','scope':'Inspect endpoints'}]})
+        self.assertEqual(updated['revision'],2)
+        decisions=updated['state']['decisions']
+        self.assertEqual([d['status'] for d in decisions],['needs_verification','needs_verification'])
+        self.assertEqual([f['status'] for f in updated['state']['confirmed_facts']],['needs_verification','needs_verification'])
+        self.assertEqual(updated['state']['subtasks']['review']['status'],'pending')
+        with self.assertRaisesRegex(TaskError,'版本冲突'):
+            self.jobs.update_workflow(created['workflow_id'],1,{'next_actions':['stale writer']})
+        self.assertEqual(self.jobs.read_workflow(created['workflow_id'])['revision'],2)
+
+    def test_persisted_task_prompt_redacts_embedded_credentials(self):
+        row=self.jobs._prepare({'prompt':'Review code API_KEY=secret-value password="hidden-value"'})
+        self.assertNotIn('secret-value',row['prompt'])
+        self.assertNotIn('hidden-value',row['prompt'])
+
+    def test_context_package_is_task_specific_sanitized_and_bounded(self):
+        wf=self.jobs.create_workflow({'goal':'Ship checkout','constraints':['No production writes'],
+            'project_instructions':['Prefer small diffs'],'confirmed_facts':['API is versioned']})
+        spec={'title':'Review payment adapter','prompt':'Inspect capture retries',
+              'workflow_id':wf['workflow_id'],'logical_task_id':'payment-review','cwd':str(self.project),
+              'context':{'scope':'Only payments module','relevant_files':['payments.py'],
+                         'constraints':['Never contact production'],'incremental_update':'API_KEY=secret-value'}}
+        row=self.jobs._prepare(spec)
+        package=__import__('json').loads(row['context_json'])
+        self.assertEqual(row['workflow_id'],wf['workflow_id'])
+        self.assertEqual(row['logical_task_id'],'payment-review')
+        self.assertIn('Project rule: preserve public API.',package['project_instructions'])
+        self.assertIn('Only payments module',package['scope'])
+        self.assertNotIn('secret-value',row['context_json'])
+        self.assertNotIn('Parent conversation full transcript',row['context_json'])
+        self.assertLessEqual(len(row['context_json']),self.jobs.settings()['context_limit'])
+
+    def test_same_logical_task_resumes_but_unrelated_task_does_not(self):
+        wf=self.jobs.create_workflow({'goal':'Inspect storage'})
+        self.jobs.resolve_session=lambda sid:str(self.project)
+        first=self.jobs._prepare({'prompt':'Inspect database','title':'Storage review','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'storage'})
+        first['session_id']='11111111-1111-4111-8111-111111111111'
+        first['status']='done'; first['result_json']=__import__('json').dumps({'conclusion':'Found index gap','unresolved':['Check migration']})
+        self.insert_rows([first])
+        with self.jobs.db() as conn:
+            conn.execute("UPDATE tasks SET session_id=?,status='done',result_json=? WHERE id=?",
+                (first['session_id'],first['result_json'],first['id']))
+        follow=self.jobs._prepare({'prompt':'Continue index review','title':'Storage continuation','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'storage'})
+        self.assertEqual(follow['source_session_id'],first['session_id'])
+        package=__import__('json').loads(follow['context_json'])
+        self.assertIn('Found index gap',package['continuation_summary'])
+        self.assertIn('Check migration',package['continuation_summary'])
+        unrelated=self.jobs._prepare({'prompt':'Review UI','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'ui'})
+        self.assertIsNone(unrelated['source_session_id'])
+
+    def test_large_session_switches_to_fresh_session_with_saved_summary(self):
+        wf=self.jobs.create_workflow({'goal':'Continue audit'})
+        self.jobs.session_metrics=lambda _sid:{'turns':90,'tokens':100}
+        first=self.jobs._prepare({'prompt':'Audit module','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'audit'})
+        first.update(session_id='66666666-6666-4666-8666-666666666666',status='done',
+            result_json='{"conclusion":"Verified parser boundary","evidence":["parser.py:9"],"unresolved":["check Unicode"],"next_steps":["add test"]}')
+        self.insert_rows([first])
+        with self.jobs.db() as conn:
+            conn.execute("UPDATE tasks SET session_id=?,status='done',result_json=? WHERE id=?",
+                (first['session_id'],first['result_json'],first['id']))
+        next_task=self.jobs._prepare({'prompt':'Continue audit','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'audit'})
+        self.assertIsNone(next_task['source_session_id'])
+        context=__import__('json').loads(next_task['context_json'])
+        self.assertIn('Verified parser boundary',context['continuation_summary'])
+        self.assertIn('check Unicode',context['continuation_summary'])
+
+    def test_failed_resume_keeps_source_session_for_next_attempt(self):
+        wf=self.jobs.create_workflow({'goal':'Resume existing analysis'})
+        original='88888888-8888-4888-8888-888888888888'
+        failed=self.jobs._prepare({'prompt':'Continue','cwd':str(self.project),'workflow_id':wf['workflow_id'],
+            'logical_task_id':'resume-test'})
+        failed.update(source_session_id=original,status='failed',error='Not inside a trusted directory',finished=time.time())
+        self.insert_rows([failed])
+        follow=self.jobs._prepare({'prompt':'Continue after startup fix','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'resume-test'})
+        self.assertEqual(follow['source_session_id'],original)
+
+    def test_missing_session_falls_back_to_new_session(self):
+        wf=self.jobs.create_workflow({'goal':'Review APIs'})
+        first=self.jobs._prepare({'prompt':'Review route','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'api'})
+        first.update(session_id='22222222-2222-4222-8222-222222222222',status='done',
+            result_json='{"conclusion":"Summary"}')
+        self.insert_rows([first])
+        with self.jobs.db() as conn:
+            conn.execute("UPDATE tasks SET session_id=?,status='done',result_json=? WHERE id=?",
+                (first['session_id'],first['result_json'],first['id']))
+        self.jobs.resolve_session=lambda _sid:None
+        second=self.jobs._prepare({'prompt':'Continue route','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'api'})
+        self.assertIsNone(second['source_session_id'])
+        self.assertIn('Summary',__import__('json').loads(second['context_json'])['continuation_summary'])
+
+    def test_finished_task_saves_structured_result_and_workflow_state(self):
+        wf=self.jobs.create_workflow({'goal':'Audit API'})
+        row=self.jobs._prepare({'prompt':'Audit endpoint','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'endpoint'})
+        self.jobs._insert_and_launch([row])
+        raw='{"conclusion":"No auth bypass","evidence":["guard at api.py:4"],"files":["api.py"],"changes":[],"verification":["unit tests passed"],"unresolved":[],"next_steps":[]}'
+        self.jobs.finish_task(row['id'],{'status':'done','progress':'完成','session_id':'33333333-3333-4333-8333-333333333333','final':raw})
+        saved=self.jobs.read(row['id'])
+        self.assertEqual(saved['result']['conclusion'],'No auth bypass')
+        state=self.jobs.read_workflow(wf['workflow_id'])['state']['subtasks']['endpoint']
+        self.assertEqual(state['status'],'done')
+        self.assertEqual(state['last_result']['verification'],['unit tests passed'])
+        self.assertEqual(state['session_id'],'33333333-3333-4333-8333-333333333333')
+        self.jobs.resolve_session=lambda _sid:str(self.project)
+        second=self.jobs._prepare({'prompt':'Continue audit','cwd':str(self.project),
+            'workflow_id':wf['workflow_id'],'logical_task_id':'endpoint'})
+        self.insert_rows([second])
+        second_final=json.dumps({'conclusion':'Added regression coverage','evidence':['test_api.py:20'],
+            'files':['test_api.py'],'changes':['added test'],'verification':['suite passes'],'unresolved':[],'next_steps':[]})
+        self.jobs.finish_task(second['id'],{'status':'done','session_id':'33333333-3333-4333-8333-333333333333','final':second_final})
+        rolling=self.jobs.read_workflow(wf['workflow_id'])['state']['subtasks']['endpoint']['continuation_summary']
+        self.assertIn('No auth bypass',rolling)
+        self.assertIn('Added regression coverage',rolling)
+
+    def test_parallel_context_rows_do_not_overwrite(self):
+        wf=self.jobs.create_workflow({'goal':'Review two modules'})
+        rows=[self.jobs._prepare({'prompt':'Inspect '+name,'title':name,'workflow_id':wf['workflow_id'],
+              'logical_task_id':name,'context':{'scope':'Only '+name}}) for name in ('payments','storage')]
+        saved=self.insert_rows(rows)
+        with self.jobs.db() as conn:
+            saved_rows=conn.execute('SELECT logical_task_id,context_json FROM tasks WHERE workflow_id=?',(wf['workflow_id'],)).fetchall()
+        values={r['logical_task_id']:__import__('json').loads(r['context_json'])['scope'] for r in saved_rows}
+        self.assertEqual(values,{'payments':'Only payments','storage':'Only storage'})
+
+    def test_codex_0172_resume_argv_and_safe_fallback_classification(self):
+        row={'mode':'exec','source_session_id':'44444444-4444-4444-8444-444444444444','forked_from':None,
+             'model':'m','effort':'low','prompt':'incremental','sandbox':'read-only'}
+        argv=self.jobs.codex_command(row,'codex','/tmp/final')
+        self.assertEqual(argv[:8],['codex','exec','-s','read-only','-c','approval_policy=\"never\"','--skip-git-repo-check','resume'])
+        self.assertEqual(argv[8],row['source_session_id'])
+        self.assertEqual(argv[-1],'-')
+        self.assertTrue(self.jobs.missing_session_diagnostic('Session not found'))
+        self.assertFalse(self.jobs.missing_session_diagnostic('network connection reset'))
 
 
 class SessionPageEfficiencyTests(unittest.TestCase):
@@ -220,3 +437,95 @@ class AllHistorySearchTests(unittest.TestCase):
             result=codex_server.list_delegated_sessions('needle',offset=0,limit=20)
         self.assertEqual(result['total'],1)
         self.assertEqual(result['sessions'][0]['id'],'session-24')
+
+
+class WorkflowBudgetAndBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(); self.data=Path(self.temp.name)
+        self.jobs=Jobs(self.data,lambda:{'models':[{'slug':'m','efforts':['low']}],'default':'m','effort':'low'},
+            lambda:'codex',lambda _sid:None,lambda *_:{},parent_context=lambda:{'id':'c','title':'parent'})
+        self.project=self.data/'project'; self.project.mkdir()
+
+    def tearDown(self): self.temp.cleanup()
+
+    def insert_rows(self,rows):
+        with patch('job_manager.threading.Thread'):
+            return self.jobs._insert_and_launch(rows)
+
+    def test_configurable_budget_caps_package_or_rejects_oversize_core_task(self):
+        self.jobs.save_global_preferences(None,None,4,128000)
+        wf=self.jobs.create_workflow({'goal':'Summarize subsystem','constraints':['keep read only']*90,
+            'project_instructions':['follow local style']*90,'relevant_files':[f'file-{i}.py' for i in range(90)]})
+        row=self.jobs._prepare({'prompt':'Inspect API surface','cwd':str(self.project),'workflow_id':wf['workflow_id'],
+            'logical_task_id':'api'})
+        self.assertLessEqual(len(row['context_json']),128000)
+        with self.assertRaises(TaskError):
+            self.jobs._budget_context({'task':'X'*3000,'scope':'core requirements'},1000)
+
+    def test_heartbeat_updates_do_not_bump_workflow_revision_repeatedly(self):
+        wf=self.jobs.create_workflow({'goal':'Watch task progress'})
+        row=self.jobs._prepare({'prompt':'Watch','workflow_id':wf['workflow_id'],'logical_task_id':'watch'})
+        self.insert_rows([row])
+        self.jobs.update(row['id'],status='running',session_id=None,progress='working')
+        rev1=self.jobs.read_workflow(wf['workflow_id'])['revision']
+        self.jobs.update(row['id'],heartbeat=time.time(),session_id=None,progress='still working')
+        rev2=self.jobs.read_workflow(wf['workflow_id'])['revision']
+        self.assertEqual(rev1,rev2)
+
+    def test_worker_recovery_updates_workflow_after_process_restart(self):
+        wf=self.jobs.create_workflow({'goal':'Resume interrupted work'})
+        row=self.jobs._prepare({'prompt':'Work','workflow_id':wf['workflow_id'],'logical_task_id':'recover'})
+        self.insert_rows([row])
+        with self.jobs.db() as conn:
+            conn.execute("UPDATE tasks SET status='running',worker_pid=NULL,session_id='77777777-7777-4777-8777-777777777777' WHERE id=?",(row['id'],))
+        recovered=self.jobs.read(row['id'])
+        self.assertEqual(recovered['status'],'interrupted')
+        state=self.jobs.read_workflow(wf['workflow_id'])['state']['subtasks']['recover']
+        self.assertEqual(state['status'],'interrupted')
+        self.assertEqual(state['session_id'],'77777777-7777-4777-8777-777777777777')
+        self.assertIn('worker',state['last_result']['error'])
+
+    def test_same_workflow_logical_task_cannot_run_concurrently(self):
+        wf=self.jobs.create_workflow({'goal':'Review one component'})
+        spec={'prompt':'Review component','workflow_id':wf['workflow_id'],'logical_task_id':'component'}
+        first=self.jobs._prepare(spec)
+        self.insert_rows([first])
+        with self.assertRaisesRegex(TaskError,'已有活动任务'):
+            self.jobs._prepare(spec)
+
+    def test_parallel_batch_accepts_distinct_context_packages(self):
+        wf=self.jobs.create_workflow({'goal':'Review modules'})
+        tasks=[{'prompt':'Review '+name,'title':name,'workflow_id':wf['workflow_id'],'logical_task_id':name,
+                'context':{'scope':'Only '+name}} for name in ('api','storage')]
+        with patch('job_manager.threading.Thread'):
+            result=self.jobs.submit_batch(tasks,max_parallel=2)
+        self.assertEqual(len(result['tasks']),2)
+        with self.jobs.db() as conn:
+            rows=conn.execute('SELECT workflow_id,logical_task_id,context_json FROM tasks WHERE batch_id=?',(result['batch_id'],)).fetchall()
+        self.assertTrue(all(r['workflow_id']==wf['workflow_id'] for r in rows))
+        scopes={r['logical_task_id']:__import__('json').loads(r['context_json'])['scope'] for r in rows}
+        self.assertEqual(scopes,{'api':'Only api','storage':'Only storage'})
+
+
+class JsonlSessionIdTests(unittest.TestCase):
+    def test_thread_started_event_is_saved_as_codex_session_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); project=root/'repo'; project.mkdir()
+            jobs=Jobs(root/'db',lambda:{'models':[{'slug':'m','efforts':['low']}],'default':'m','effort':'low'},
+                lambda:'codex',lambda _sid:str(project),lambda *_:{})
+            row=jobs._prepare({'prompt':'test','cwd':str(project)})
+            with patch('job_manager.threading.Thread'):
+                saved=jobs._insert_and_launch([row])[0]
+            jobs.update(saved['id'],status='running',worker_pid=os.getpid())
+            event_script=root/'emit.py'
+            event_script.write_text("import json; print(json.dumps({'type':'thread.started','thread_id':'55555555-5555-4555-8555-555555555555'}))\n")
+            internal=jobs.read(saved['id'],internal=True)
+            with tempfile.TemporaryFile(mode='w+b') as inp:
+                result,sid,diagnostic,progress=jobs.run_codex_process([sys.executable,str(event_script)],str(project),
+                    dict(os.environ),inp,internal,saved['id'],time.time(),'starting')
+            self.assertEqual(result['status'],'done')
+            self.assertEqual(sid,'55555555-5555-4555-8555-555555555555')
+
+
+if __name__ == '__main__':
+    unittest.main()
