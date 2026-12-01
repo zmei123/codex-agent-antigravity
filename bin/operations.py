@@ -10,7 +10,7 @@ import time
 
 from job_manager import TaskError, git
 
-ID = re.compile(r'[0-9a-f]{32}\Z')
+ID = re.compile(r'[0-9a-f]{32}\\Z')
 ACTIVE_STATES = ('queued', 'running', 'cancelling')
 STATUS_KEYS = ('queued', 'running', 'cancelling', 'done', 'failed', 'cancelled', 'blocked', 'interrupted')
 
@@ -88,7 +88,7 @@ def review_result(row):
     if row.get('progress') == '没有差异':
         return {**result, 'outcome': 'no_diff'}
     text = raw.strip()
-    match = re.fullmatch(r'```(?:json)?\s*\n(.*?)\n```', text, re.S | re.I)
+    match = re.fullmatch(r'```(?:json)?\\s*\\n(.*?)\\n```', text, re.S | re.I)
     if match:
         text = match[1]
     try:
@@ -106,7 +106,7 @@ def review_result(row):
             title = item.get('title')
             title = title if isinstance(title, str) else ''
             priority = item.get('priority')
-            tagged = re.search(r'\[P([0-3])\]', title, re.I)
+            tagged = re.search(r'\\[P([0-3])\\]', title, re.I)
             result['findings'].append({'title': title, 'severity': item.get('severity') or (f'P{priority}' if type(priority) is int and 0 <= priority <= 3 else
                       (f'P{tagged[1]}' if tagged else None)),
                 'file': location.get('absolute_file_path') or location.get('file_path') or item.get('file'),
@@ -116,17 +116,17 @@ def review_result(row):
                 'summary': report.get('overall_explanation') or report.get('summary'),
                 'findings_truncated': len(report['findings']) > 100}
     # Codex also emits native review bullets with a severity label and optional location.
-    headings = list(re.finditer(r'^\s*[-*]\s+\[(P[0-3])\]\s+([^\n]+)', text, re.M))
+    headings = list(re.finditer(r'^\\s*[-*]\\s+\\[(P[0-3])\\]\\s+([^\\n]+)', text, re.M))
     for i, heading in enumerate(headings[:100]):
         name = heading[2].strip()
-        loc = re.search(r'\s+[—–-]\s+`?(.+?):(\d+)(?:[–-](\d+))?`?\s*$', name)
+        loc = re.search(r'\\s+[—–-]\\s+`?(.+?):(\\d+)(?:[–-](\\d+))?`?\\s*$', name)
         end = headings[i + 1].start() if i + 1 < len(headings) else len(text)
         result['findings'].append({'title': name[:loc.start()].strip() if loc else name, 'severity': heading[1],
             'file': loc[1] if loc else None, 'start_line': int(loc[2]) if loc else None,
             'end_line': int(loc[3] or loc[2]) if loc else None, 'evidence': text[heading.end():end].strip()})
     if headings:
         return {**result, 'format': 'review_bullets', 'outcome': 'findings', 'findings_truncated': len(headings) > 100}
-    if re.fullmatch(r'(?:no (?:actionable )?(?:findings|issues)(?: found)?\.?|没有发现(?:问题)?[。！]?)', text, re.I):
+    if re.fullmatch(r'(?:no (?:actionable )?(?:findings|issues)(?: found)?\\.?|没有发现(?:问题)?[。！]?)', text, re.I):
         return {**result, 'format': 'text', 'outcome': 'no_findings'}
     return {**result, 'format': 'text', 'outcome': 'unparsed' if text else 'review_failed'}
 
@@ -195,7 +195,7 @@ def clean_plan(jobs, conn, row):
         if any((r['cwd'] and Path(r['cwd']).resolve().is_relative_to(expected)) or
                (row['session_id'] and r['source_session_id'] == row['session_id']) for r in active):
             raise TaskError('另有任务在使用该工作树或续接该会话。')
-        registered = git(repo, 'worktree', 'list', '--porcelain', '-z').split('\0')
+        registered = git(repo, 'worktree', 'list', '--porcelain', '-z').split('\\0')
         if f'worktree {expected}' not in registered:
             raise TaskError('Git 未确认这是原仓库注册的工作树。')
         if git(expected, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored'):
