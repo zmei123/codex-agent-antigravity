@@ -39,7 +39,11 @@ def batch_status(jobs, batch_id, include_results=False):
     tasks = []
     for row in rows:
         task = {k: row[k] for k in ('id', 'title', 'status', 'progress', 'session_id', 'error')}
+        task.update({k:row[k] for k in ('workflow_id','logical_task_id') if k in row.keys()})
         if include_results:
+            raw_result=row['result_json'] if 'result_json' in row.keys() else None
+            try: task['structured_result']=json.loads(raw_result) if raw_result else None
+            except (ValueError,TypeError): task['structured_result']=None
             task['final'] = (row['final'] or '')[:6000] or None
             task['result_truncated'] = len(row['final'] or '') > 6000
         tasks.append(task)
@@ -47,9 +51,10 @@ def batch_status(jobs, batch_id, include_results=False):
 
 
 def batch_notices(jobs):
+    # Include ongoing batches and recent finished ones so a short batch is not missed between polls.
     with jobs.db() as conn:
         jobs.reconcile(conn)
-        rows = conn.execute('''SELECT batch_id,id,title,status,finished,progress,final,error FROM tasks WHERE batch_id IN (
+        rows = conn.execute('''SELECT batch_id,id,title,status,finished,progress,final,error,result_json FROM tasks WHERE batch_id IN (
             SELECT batch_id FROM tasks WHERE batch_id IS NOT NULL
               AND (status IN ('queued','running','cancelling') OR finished>=?)
             GROUP BY batch_id ORDER BY MAX(created) DESC LIMIT 30)
@@ -60,9 +65,14 @@ def batch_notices(jobs):
     summaries=[]
     for batch_id, group in groups.items():
         summary=batch_summary(group)
-        summary['tasks']=[{'id':r['id'],'title':r['title'],'status':r['status'],
-            'failure_category':jobs.failure_category(r['status'],r['error']),
-            'summary':(r['error'] or r['final'] or r['progress'] or '')[:280]} for r in group]
+        summary['tasks']=[]
+        for r in group:
+            try: structured=json.loads(r['result_json']) if r['result_json'] else None
+            except (ValueError,TypeError): structured=None
+            summary['tasks'].append({'id':r['id'],'title':r['title'],'status':r['status'],
+                'failure_category':jobs.failure_category(r['status'],r['error']),
+                'summary':((structured or {}).get('conclusion') or r['error'] or r['final'] or r['progress'] or '')[:280],
+                'result':structured})
         summaries.append(summary)
     return summaries
 
@@ -105,6 +115,7 @@ def review_result(row):
         return {**result, 'format': 'json', 'outcome': 'findings' if report['findings'] else 'no_findings',
                 'summary': report.get('overall_explanation') or report.get('summary'),
                 'findings_truncated': len(report['findings']) > 100}
+    # Codex also emits native review bullets with a severity label and optional location.
     headings = list(re.finditer(r'^\\s*[-*]\\s+\\[(P[0-3])\\]\\s+([^\\n]+)', text, re.M))
     for i, heading in enumerate(headings[:100]):
         name = heading[2].strip()
@@ -179,6 +190,7 @@ def clean_plan(jobs, conn, row):
         repo = Path(row['project']).resolve(strict=True)
         if expected.parent.is_symlink() or expected.is_symlink() or not expected.is_dir() or Path(row['cwd']).resolve() != expected:
             raise TaskError('任务工作树的路径不匹配。')
+        # Refuse while another task is using this directory or continuing this session.
         active = conn.execute("SELECT cwd,source_session_id FROM tasks WHERE status IN ('queued','running','cancelling')").fetchall()
         if any((r['cwd'] and Path(r['cwd']).resolve().is_relative_to(expected)) or
                (row['session_id'] and r['source_session_id'] == row['session_id']) for r in active):
@@ -218,6 +230,7 @@ def cleanup(jobs, task_id, confirmation=None):
             path = Path(candidate['path'])
             try:
                 if candidate['kind'] == 'worktree':
+                    # Git itself re-checks cleanliness; no force and no branch deletion.
                     git(candidate['project'], 'worktree', 'remove', '--', str(path))
                 else:
                     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
