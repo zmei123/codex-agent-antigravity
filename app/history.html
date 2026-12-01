@@ -173,7 +173,7 @@ const callTool = (name, args) => request('tools/call', {name, arguments: args ||
 
 // ---- helpers ---------------------------------------------------------------
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? '').replace(/[&<>\"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;'}[c]));
+const esc = (s) => String(s ?? '').replace(/[&<>\"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function fmtDur(ms) { if (!ms) return '—'; const s = Math.round(ms/1000); if (s < 60) return s + ' 秒';
   const m = Math.floor(s/60); return m < 60 ? `${m} 分 ${s%60} 秒` : `${Math.floor(m/60)} 时 ${m%60} 分`; }
 function fmtTok(n) { if (!n) return '—'; return n >= 1e6 ? (n/1e6).toFixed(1)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'k' : String(n); }
@@ -190,8 +190,8 @@ const STATUS = {done: ['已完成', 'st-done'], aborted: ['已中断', 'st-abort
 const STATUS_LABEL = {queued:'排队中',running:'运行中',cancelling:'正在取消',done:'已完成',failed:'失败',cancelled:'已取消',blocked:'受阻',interrupted:'异常中断'};
 const collapsedGroups = new Set();
 let sessionOffset = 0, sessionQuery = '', nextSessionOffset = null, sessionTotal = 0;
-let pullStartY=null, pullDistance=0, wheelPull=0, pullTriggered=false;
 const SESSION_PAGE_SIZE = 20, MAX_VISIBLE_SESSIONS = 100;
+let pullStartY=null, pullDistance=0, wheelPull=0, pullTriggered=false;
 const PULL_TO_LOAD_THRESHOLD=72, WHEEL_PULL_THRESHOLD=120;
 function pullAvailable() { return !sessionLoading && nextSessionOffset!==null && sessions.length<MAX_VISIBLE_SESSIONS; }
 function renderPullHint(distance, threshold, loading=false) {
@@ -327,7 +327,7 @@ async function loadList(append=false) {
       if(match) { sessions.push(match); renderList(); }
     }
     if(current && !sessions.some(x=>x.id===current.id)) {
-      current=null; $('title').textContent='Codex 历史对话';
+      current=null; $('title').textContent='Codex 会话历史';
       $('conv').innerHTML='<div class="empty">该会话已不属于 Antigravity 委派任务</div>';
     } else if(current) {
       const fresh=sessions.find(x=>x.id===current.id);
