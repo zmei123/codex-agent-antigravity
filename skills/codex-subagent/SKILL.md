@@ -12,7 +12,7 @@ Codex is an external peer launched through local `codex exec`, not an Antigravit
 - `codex_run(prompt, title?, cwd?, model?, reasoning_effort?, sandbox?, allow_write?, timeout_seconds?, session_id?, fork?)`: submit one task and get a task ID.
 - `codex_run_batch(tasks, max_parallel?)`: atomically submit 1–8 independent subtasks. Each task has a self-contained prompt and optional title, cwd, model, effort, timeout. Returns a batch ID and each task ID.
 - `codex_review(cwd, base?, model?, reasoning_effort?, timeout_seconds?)`: read-only Git review of uncommitted changes or a diff against a base ref. The installed Codex CLI does not accept a custom focus prompt together with review-scope flags.
-- `codex_task_status(task_id)` / `codex_cancel_task(task_id)` / `codex_retry_task(task_id)`: inspect, cancel, or explicitly create a new attempt for a failed/interrupted/blocked/blocked delegated task; no automatic retries.
+- `codex_task_status(task_id)` / `codex_cancel_task(task_id)` / `codex_retry_task(task_id)`: inspect, cancel, or explicitly create a new attempt for a failed/interrupted/blocked delegated task; no automatic retries.
 - `codex_batch_status(batch_id, include_results?)`: get per-status batch counts, all task IDs, and optional bounded results in one call.
 - Use `codex_workflow_create/read/update` for durable parent-task state. Pass `workflow_id`, stable `logical_task_id`, and a concise per-task `context` to `codex_run` or `codex_run_batch`; native `codex_review` does not accept context packages. Same-workflow/same-logical-task follow-ups resume the saved session, while unrelated task IDs start fresh.
 - `codex_diagnose(cwd?)`: inspect local CLI/login signals, project readability, DB health, queue depth and concurrency without a model request.
