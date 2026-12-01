@@ -47,7 +47,7 @@ def clip(s, n=MAX_BLOCK):
         return ""
     if not isinstance(s, str):
         s = json.dumps(s, ensure_ascii=False)
-    return s if len(s) \u003c= n else s[:n] + f"\n… [已截断 {len(s) - n} 字符]"
+    return s if len(s) <= n else s[:n] + f"\n… [已截断 {len(s) - n} 字符]"
 
 
 # ---------------------------------------------------------------- sessions
@@ -175,7 +175,7 @@ def parse_session(path, full=True):
                 elif ty == "CommandExecution":
                     cmd = it.get("command")
                     if isinstance(cmd, list):
-                        cmd = cmd[-1] if len(cmd) \u003e 1 and cmd[0].endswith(("sh", "zsh", "bash")) else " ".join(cmd)
+                        cmd = cmd[-1] if len(cmd) > 1 and cmd[0].endswith(("sh", "zsh", "bash")) else " ".join(cmd)
                     out = it.get("aggregated_output") or it.get("output") or ""
                     blocks.append({"k": "command", "text": clip(cmd, 1500), "out": clip(out, 2500),
                                    "exit": it.get("exit_code"), "cwd": it.get("cwd"), "ts": ts})
@@ -195,7 +195,7 @@ def parse_session(path, full=True):
             role = p.get("role")
             if role in ("user", "assistant"):
                 txt = agent_text(p)
-                if role == "user" and (txt.startswith("# AGENTS.md") or txt.startswith("\u003c")):
+                if role == "user" and (txt.startswith("# AGENTS.md") or txt.startswith("<")):
                     continue
                 fallback.append({"k": role, "text": clip(txt, 20000), "ts": ts})
                 if role == "user" and meta["first_user"] is None and txt.strip():
@@ -221,8 +221,8 @@ def summarize(path, archived, names):
         _cache[path] = (key, meta)
     sid = meta.get("id") or os.path.basename(path)
     title = names.get(sid) or (meta.get("first_user") or "(无标题)").replace("\n", " ")[:60]
-    status = "running" if meta["turns"] and meta["completed"] + meta["aborted"] \u003c meta["turns"] else (
-        "aborted" if meta["aborted"] and meta["aborted"] \u003e= meta["completed"] else "done")
+    status = "running" if meta["turns"] and meta["completed"] + meta["aborted"] < meta["turns"] else (
+        "aborted" if meta["aborted"] and meta["aborted"] >= meta["completed"] else "done")
     return {
         "id": sid, "path": path, "title": title, "cwd": meta.get("cwd"),
         "origin": meta.get("origin") or meta.get("source"), "model": meta.get("model"),
@@ -322,7 +322,7 @@ def list_delegated_sessions(query=None,offset=0,limit=20):
             if q in haystack.lower(): matches.append(session)
         total=len(matches)
         sessions=matches[offset:offset+limit]
-    return {'sessions':sessions,'total':total,'next_offset':offset+limit if offset+limit\u003ctotal else None}
+    return {'sessions':sessions,'total':total,'next_offset':offset+limit if offset+limit<total else None}
 
 
 def session_activity(sid):
@@ -360,7 +360,7 @@ def get_session(session_id):
         return None
     meta, blocks = parse_session(f, full=True)
     summ = summarize(f, arch, thread_names())
-    truncated = len(blocks) \u003e MAX_BLOCKS
+    truncated = len(blocks) > MAX_BLOCKS
     return {"session": summ, "blocks": blocks[-MAX_BLOCKS:], "truncated": truncated}
 
 
@@ -381,7 +381,7 @@ def transcript_text(data, max_chars=30000):
         elif k == "tool":
             lines.append("[工具] " + b["text"])
     s = "\n".join(lines)
-    if len(s) \u003e max_chars:
+    if len(s) > max_chars:
         s = "…(仅显示末尾)\n" + s[-max_chars:]
     return s
 
@@ -397,7 +397,7 @@ def codex_models():
         pass
 
     def top(key):
-        m = re.search(r'^\\s*' + key + r'\\s*=\\s*"([^"]*)"', cfg.split("\\n[")[0], re.M)
+        m = re.search(r'^\s*' + key + r'\s*=\s*"([^"]*)"', cfg.split("\n[")[0], re.M)
         return m.group(1) if m else None
 
     default, effort = top("model"), top("model_reasoning_effort")
@@ -466,7 +466,7 @@ def observed_model(sid, since):
         else:
             continue
         try:
-            if datetime.fromisoformat(d['timestamp'].replace('Z', '+00:00')).timestamp() \u003c since:
+            if datetime.fromisoformat(d['timestamp'].replace('Z', '+00:00')).timestamp() < since:
                 continue
         except (KeyError, TypeError, ValueError):
             continue
@@ -475,9 +475,20 @@ def observed_model(sid, since):
     return actual
 
 
+def codex_session_metrics(session_id):
+    path=exact_session_path(session_id)
+    if not path:
+        return {}
+    try:
+        meta,_=parse_session(path,full=False)
+        return {'turns':meta.get('turns',0),'tokens':meta.get('tokens',0)}
+    except (OSError,ValueError):
+        return {}
+
+
 def current_parent_context():
     conversation_id=os.environ.get('ANTIGRAVITY_CONVERSATION_ID')
-    if not conversation_id or len(conversation_id)\u003e256:
+    if not conversation_id or len(conversation_id)>256:
         return None
     title=os.environ.get('ANTIGRAVITY_CONVERSATION_TITLE')
     address=os.environ.get('ANTIGRAVITY_LS_ADDRESS')
