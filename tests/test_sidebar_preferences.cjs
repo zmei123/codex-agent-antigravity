@@ -7,7 +7,7 @@ const {test} = require('node:test');
 const html = fs.readFileSync(path.join(__dirname, '../app/history.html'), 'utf8');
 const lastHandler = "$('saveGlobalPrefs').onclick = saveGlobalPreferences;";
 const handlers = html.slice(html.indexOf("$('globalModel').onchange"), html.indexOf(lastHandler) + lastHandler.length);
-const prefs = html.slice(html.indexOf('let globalCfg,'), html.lastIndexOf('\u003c/script\u003e'));
+const prefs = html.slice(html.indexOf('let globalCfg,'), html.lastIndexOf('</script>'));
 function sidebar(data, {failLoad = false, failSave = false} = {}) {
   const elements = new Map(), calls = [];
   const el = (id) => {
