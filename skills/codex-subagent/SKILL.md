@@ -12,11 +12,12 @@ Codex is an external peer launched through local `codex exec`, not an Antigravit
 - `codex_run(prompt, title?, cwd?, model?, reasoning_effort?, sandbox?, allow_write?, timeout_seconds?, session_id?, fork?)`: submit one task and get a task ID.
 - `codex_run_batch(tasks, max_parallel?)`: atomically submit 1–8 independent subtasks. Each task has a self-contained prompt and optional title, cwd, model, effort, timeout. Returns a batch ID and each task ID.
 - `codex_review(cwd, base?, model?, reasoning_effort?, timeout_seconds?)`: read-only Git review of uncommitted changes or a diff against a base ref. The installed Codex CLI does not accept a custom focus prompt together with review-scope flags.
-- `codex_task_status(task_id)` / `codex_cancel_task(task_id)` / `codex_retry_task(task_id)`: inspect, cancel, or explicitly create a new attempt for a failed/interrupted/blocked delegated task; no automatic retries.
+- `codex_task_status(task_id)` / `codex_cancel_task(task_id)` / `codex_retry_task(task_id)`: inspect, cancel, or explicitly create a new attempt for a failed/interrupted/blocked/blocked delegated task; no automatic retries.
 - `codex_batch_status(batch_id, include_results?)`: get per-status batch counts, all task IDs, and optional bounded results in one call.
+- Use `codex_workflow_create/read/update` for durable parent-task state. Pass `workflow_id`, stable `logical_task_id`, and a concise per-task `context` to `codex_run` or `codex_run_batch`; native `codex_review` does not accept context packages. Same-workflow/same-logical-task follow-ups resume the saved session, while unrelated task IDs start fresh.
 - `codex_diagnose(cwd?)`: inspect local CLI/login signals, project readability, DB health, queue depth and concurrency without a model request.
 - `codex_cleanup_preview(task_id)`: preview cleanup candidates. In the Codex panel, removal requires explicit confirmation. Never force-remove or automatically clean a worktree.
-- `codex_list_models()` / `codex_history(session_id?, query?)` / `codex_read_session(session_id)`.
+- `codex_workflow_create(title?, goal, acceptance_criteria?, constraints?, project_instructions?, relevant_files?, confirmed_facts?, decisions?, open_questions?)`, `codex_workflow_read(workflow_id)`, `codex_workflow_update(workflow_id, expected_revision, patch)`: create/read revisioned parent-task state and update it without losing concurrent changes. Add only relevant, verified context; never paste the full parent conversation.
 
 ## Dispatch policy
 
@@ -32,6 +33,14 @@ Codex is an external peer launched through local `codex exec`, not an Antigravit
 ## Delegated conversation attribution
 
 A new task records the current Antigravity conversation ID/title using the documented local ConversationService when the host exposes them. Session history groups by that conversation and shows the delegated task title; search matches both. If the host/title is unavailable or the task predates attribution, show it under “未分类的历史委派” rather than guessing. Follow-ups inherit the originating delegated conversation.
+
+## Context handoff
+
+Create one workflow record for a multi-step parent task. Store only the goal, acceptance criteria, explicit constraints, relevant project instructions, verified facts/decisions, open questions and subtask plan. Increment workflow revisions with the revision returned by read/create; stale updates are rejected. Never copy the full parent transcript or sibling Codex transcripts into a child context.
+
+Each child gets its own bounded context package. The configured default budget is 256K serialized characters (128K, 256K, 512K, or 1M configurable in the sidebar). The task instruction, constraints, project instructions, verified facts, decisions and file references are prioritized; optional context is reduced first, and an oversized core task is rejected rather than silently losing requirements. Results are normalized to conclusion, evidence, files, changes, verification, unresolved items and next steps; unparseable replies are preserved as the conclusion text.
+
+Codex CLI 0.172.0 was checked locally: `codex exec resume SESSION_ID PROMPT` is supported. Resume is attempted only for the same workflow/logical-task pair, project and sandbox, with a valid saved session ID. Session turns/tokens are read from the local Codex session record; once a session reaches its derived threshold (turn limit based on context budget or 4× budget tokens), the next related attempt starts a new session with a saved summary. Session size is measured from local Codex JSONL turn/token events. A session rolls over when turns reach `max(8, min(80, context_limit // 500))` or tokens reach four times the character budget. The saved structured result becomes the new-session summary. A definite missing-session error also falls back once; arbitrary command failures are not replayed. Original Codex session files are not deleted.
 
 ## Limits
 
