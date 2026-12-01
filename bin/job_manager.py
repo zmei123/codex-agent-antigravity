@@ -259,7 +259,7 @@ class Jobs:
             cursor=conn.execute('UPDATE workflows SET state_json=?,revision=?,updated=? WHERE id=? AND revision=?',
                 (json.dumps(state,ensure_ascii=False),revision,now,workflow_id,expected_revision))
             if cursor.rowcount!=1: raise TaskError('workflow 更新冲突，请重新读取后重试。')
-        return {'workflow_id':workflow_id,'title':row['title'],'revision':revision,'updated':now,'state':state}
+        return {'workflow_id':row['id'],'title':row['title'],'revision':revision,'updated':now,'state':state}
 
     def _budget_context(self,package,limit):
         # Priority: task-specific requirements, user constraints, project instructions,
@@ -746,7 +746,7 @@ class Jobs:
             if global_running>=global_limit:return False
             if row['batch_id'] and row['batch_limit']:
                 batch_running=conn.execute("SELECT count(*) FROM tasks WHERE batch_id=? AND status IN ('running','cancelling')",(row['batch_id'],)).fetchone()[0]
-                if batch_running>row['batch_limit']:return False
+                if batch_running>=row['batch_limit']:return False
             now=time.time(); cur=conn.execute("UPDATE tasks SET status='running',started=?,heartbeat=?,worker_pid=?,progress=? WHERE id=? AND status='queued'",
                 (now,now,os.getpid(),'正在启动 Codex…',task_id))
             if cur.rowcount and row['workflow_id'] and row['logical_task_id']:
