@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+"""Codex Agent MCP server (stdio, stdlib only)."""
 from datetime import datetime
 import glob
 import json
@@ -45,7 +47,7 @@ def clip(s, n=MAX_BLOCK):
         return ""
     if not isinstance(s, str):
         s = json.dumps(s, ensure_ascii=False)
-    return s if len(s) <= n else s[:n] + f"\n… [已截断 {len(s) - n} 字符]"
+    return s if len(s) \u003c= n else s[:n] + f"\n… [已截断 {len(s) - n} 字符]"
 
 
 # ---------------------------------------------------------------- sessions
@@ -173,7 +175,7 @@ def parse_session(path, full=True):
                 elif ty == "CommandExecution":
                     cmd = it.get("command")
                     if isinstance(cmd, list):
-                        cmd = cmd[-1] if len(cmd) > 1 and cmd[0].endswith(("sh", "zsh", "bash")) else " ".join(cmd)
+                        cmd = cmd[-1] if len(cmd) \u003e 1 and cmd[0].endswith(("sh", "zsh", "bash")) else " ".join(cmd)
                     out = it.get("aggregated_output") or it.get("output") or ""
                     blocks.append({"k": "command", "text": clip(cmd, 1500), "out": clip(out, 2500),
                                    "exit": it.get("exit_code"), "cwd": it.get("cwd"), "ts": ts})
@@ -193,7 +195,7 @@ def parse_session(path, full=True):
             role = p.get("role")
             if role in ("user", "assistant"):
                 txt = agent_text(p)
-                if role == "user" and (txt.startswith("# AGENTS.md") or txt.startswith("<")):
+                if role == "user" and (txt.startswith("# AGENTS.md") or txt.startswith("\u003c")):
                     continue
                 fallback.append({"k": role, "text": clip(txt, 20000), "ts": ts})
                 if role == "user" and meta["first_user"] is None and txt.strip():
@@ -219,8 +221,8 @@ def summarize(path, archived, names):
         _cache[path] = (key, meta)
     sid = meta.get("id") or os.path.basename(path)
     title = names.get(sid) or (meta.get("first_user") or "(无标题)").replace("\n", " ")[:60]
-    status = "running" if meta["turns"] and meta["completed"] + meta["aborted"] < meta["turns"] else (
-        "aborted" if meta["aborted"] and meta["aborted"] >= meta["completed"] else "done")
+    status = "running" if meta["turns"] and meta["completed"] + meta["aborted"] \u003c meta["turns"] else (
+        "aborted" if meta["aborted"] and meta["aborted"] \u003e= meta["completed"] else "done")
     return {
         "id": sid, "path": path, "title": title, "cwd": meta.get("cwd"),
         "origin": meta.get("origin") or meta.get("source"), "model": meta.get("model"),
@@ -320,7 +322,7 @@ def list_delegated_sessions(query=None,offset=0,limit=20):
             if q in haystack.lower(): matches.append(session)
         total=len(matches)
         sessions=matches[offset:offset+limit]
-    return {'sessions':sessions,'total':total,'next_offset':offset+limit if offset+limit<total else None}
+    return {'sessions':sessions,'total':total,'next_offset':offset+limit if offset+limit\u003ctotal else None}
 
 
 def session_activity(sid):
@@ -358,7 +360,7 @@ def get_session(session_id):
         return None
     meta, blocks = parse_session(f, full=True)
     summ = summarize(f, arch, thread_names())
-    truncated = len(blocks) > MAX_BLOCKS
+    truncated = len(blocks) \u003e MAX_BLOCKS
     return {"session": summ, "blocks": blocks[-MAX_BLOCKS:], "truncated": truncated}
 
 
@@ -379,7 +381,7 @@ def transcript_text(data, max_chars=30000):
         elif k == "tool":
             lines.append("[工具] " + b["text"])
     s = "\n".join(lines)
-    if len(s) > max_chars:
+    if len(s) \u003e max_chars:
         s = "…(仅显示末尾)\n" + s[-max_chars:]
     return s
 
@@ -395,7 +397,7 @@ def codex_models():
         pass
 
     def top(key):
-        m = re.search(r'^\s*' + key + r'\s*=\s*"([^"]*)"', cfg.split("\n[")[0], re.M)
+        m = re.search(r'^\\s*' + key + r'\\s*=\\s*"([^"]*)"', cfg.split("\\n[")[0], re.M)
         return m.group(1) if m else None
 
     default, effort = top("model"), top("model_reasoning_effort")
@@ -464,7 +466,7 @@ def observed_model(sid, since):
         else:
             continue
         try:
-            if datetime.fromisoformat(d['timestamp'].replace('Z', '+00:00')).timestamp() < since:
+            if datetime.fromisoformat(d['timestamp'].replace('Z', '+00:00')).timestamp() \u003c since:
                 continue
         except (KeyError, TypeError, ValueError):
             continue
@@ -475,7 +477,7 @@ def observed_model(sid, since):
 
 def current_parent_context():
     conversation_id=os.environ.get('ANTIGRAVITY_CONVERSATION_ID')
-    if not conversation_id or len(conversation_id)>256:
+    if not conversation_id or len(conversation_id)\u003e256:
         return None
     title=os.environ.get('ANTIGRAVITY_CONVERSATION_TITLE')
     address=os.environ.get('ANTIGRAVITY_LS_ADDRESS')
@@ -502,7 +504,7 @@ job_data = os.environ.get('CODEX_AGENT_DATA')
 if not job_data or not os.path.isabs(job_data):
     job_data = os.path.expanduser('~/Library/Application Support/Codex Agent')
 jobs = Jobs(job_data, codex_models, find_codex, session_cwd, observed_model,
-            worker_entry=os.path.abspath(__file__), parent_context=current_parent_context)
+            worker_entry=os.path.abspath(__file__), parent_context=current_parent_context, session_metrics=codex_session_metrics)
 
 
 # ---------------------------------------------------------------- MCP
@@ -529,22 +531,30 @@ BOOL = {'type': 'boolean'}
 TASK_ID = {'task_id': STR}
 SESSION_ID = {'session_id': STR}
 QUERY = {'query': STR}
+CONTEXT = {'type':'object','additionalProperties':False,'properties':{
+    'scope':STR,'acceptance_criteria':{'type':'array','items':STR,'maxItems':30},
+    'constraints':{'type':'array','items':STR,'maxItems':50},'project_instructions':{'type':'array','items':STR,'maxItems':50},
+    'relevant_files':{'type':'array','items':STR,'maxItems':50},'incremental_update':STR,'output_format':STR}}
 TASK_ARGS = {'prompt': STR, 'title': STR, 'cwd': STR, 'model': STR, 'reasoning_effort': STR,
+             'workflow_id':STR,'logical_task_id':STR,'context':CONTEXT,'new_session':BOOL,
              **SESSION_ID, 'fork': BOOL, 'allow_write': BOOL, 'sandbox': {'type': 'string', 'enum': ['read-only', 'workspace-write']},
              'timeout_seconds': {'type': 'integer', 'minimum': 5, 'maximum': 1800}}
 TOOLS = [
     {'name': 'codex_run', 'title': 'Delegate to Codex',
-     'description': 'Submit one explicitly requested task to the local Codex CLI and return a task ID immediately. Omit model/effort to use global plugin preferences, then local Codex configuration. Read-only by default; authorized writes require allow_write=true and run in a detached Git worktree from committed HEAD.',
+     'description': 'Submit one explicitly requested task to the local Codex CLI. Optional workflow_id/logical_task_id/context provide bounded task-specific context and same-workflow continuation. Returns a task ID immediately. Read-only by default; authorized writes require allow_write=true and run in a detached Git worktree.',
      'inputSchema': schema(TASK_ARGS, ['prompt'])},
     {'name': 'codex_run_batch', 'title': 'Delegate independent tasks to Codex',
-     'description': 'Submit 1–8 independent read-only sub-agent tasks atomically. The parent agent decides whether tasks can run in parallel. A bounded global and per-batch concurrency limit queues excess tasks. Returns a batch ID and each task ID.',
+     'description': 'Submit 1–8 independent read-only tasks through the existing queue. Optional workflow_id binds the tasks to persistent parent context; each item may supply logical_task_id and its own context package. Returns a batch ID and task IDs.',
      'inputSchema': schema({'tasks': {'type':'array','minItems':1,'maxItems':8,'items': {'type':'object','additionalProperties':False,
-       'properties': {'prompt':STR,'title':STR,'cwd':STR,'model':STR,'reasoning_effort':STR,'timeout_seconds':{'type':'integer','minimum':5,'maximum':1800}},
-       'required':['prompt']}},'max_parallel':{'type':'integer','minimum':1,'maximum':8}},['tasks'])},
+       'properties': {'prompt':STR,'title':STR,'cwd':STR,'model':STR,'reasoning_effort':STR,'logical_task_id':STR,'context':CONTEXT,'new_session':BOOL,'timeout_seconds':{'type':'integer','minimum':5,'maximum':1800}},
+       'required':['prompt']}},'max_parallel':{'type':'integer','minimum':1,'maximum':8},'workflow_id':STR},['tasks'])},
     {'name': 'codex_review', 'title': 'Review project changes with Codex',
      'description': 'Queue Codex native read-only review of uncommitted Git changes or changes against base. The installed CLI does not accept a custom focus prompt in review mode. Get findings with codex_task_status.',
      'inputSchema': schema({'cwd':STR,'base':STR,'model':STR,'reasoning_effort':STR,'timeout_seconds':{'type':'integer','minimum':5,'maximum':1800}}, ['cwd'])},
-    {'name': 'codex_task_status', 'title':'Read Codex task status','description':'Read task status and final result by task ID.','inputSchema':schema(TASK_ID,['task_id'])},
+     {'name':'codex_workflow_create','title':'Create Codex workflow context','description':'Create a persistent, revisioned parent-task state for scoped Codex subagents. Do not copy the full parent conversation; add only relevant constraints, project instructions and verified facts.','inputSchema':schema({'title':STR,'goal':STR,'acceptance_criteria':{'type':'array','items':STR,'maxItems':100},'constraints':{'type':'array','items':STR,'maxItems':100},'project_instructions':{'type':'array','items':STR,'maxItems':100},'relevant_files':{'type':'array','items':STR,'maxItems':100},'confirmed_facts':{'type':'array','items':{'oneOf':[STR,{'type':'object'}]},'maxItems':100},'decisions':{'type':'array','items':{'oneOf':[STR,{'type':'object'}]},'maxItems':100},'open_questions':{'type':'array','items':{'oneOf':[STR,{'type':'object'}]},'maxItems':100}},['goal'])},
+     {'name':'codex_workflow_read','title':'Read Codex workflow context','description':'Read persistent parent-task state, subtask progress and revision before planning or updating dependent work.','inputSchema':schema({'workflow_id':STR},['workflow_id'])},
+     {'name':'codex_workflow_update','title':'Update Codex workflow context','description':'Update workflow state with optimistic revision checking. Add verified facts/decisions, mark conflicting decisions for verification, update subtask plans and resolve questions.','inputSchema':schema({'workflow_id':STR,'expected_revision':{'type':'integer','minimum':1},'patch':{'type':'object'}},['workflow_id','expected_revision','patch'])},
+    {'name': 'codex_task_status', 'title':'Read Codex task status','description':'Read task status, session ID and normalized result (conclusion/evidence/files/changes/verification/unresolved/next steps) by task ID.','inputSchema':schema(TASK_ID,['task_id'])},
     {'name':'codex_retry_task','title':'Retry failed Codex task','description':'Explicitly create a new attempt for a failed, interrupted, or blocked delegated task. It does not retry automatically.','inputSchema':schema(TASK_ID,['task_id'])},
     {'name':'codex_cancel_task','title':'Cancel Codex task','description':'Request task cancellation; this does not roll back file changes.','inputSchema':schema(TASK_ID,['task_id'])},
     {'name':'codex_history','title':'Codex history','description':'Open the single delegated session-history panel.','inputSchema':schema({**SESSION_ID,**QUERY}),'_meta':ui_meta(True)},
@@ -556,7 +566,7 @@ TOOLS = [
     app_tool('app_cleanup', {**TASK_ID,'confirmation':STR}, ['task_id']),
     app_tool('app_diagnose', {'cwd':STR}),
     app_tool('app_models',{}),
-    app_tool('app_save_global_preferences',{'model':STR,'effort':STR,'max_parallel':{'type':'integer','minimum':1,'maximum':8}},['model','effort','max_parallel']),
+    app_tool('app_save_global_preferences',{'model':STR,'effort':STR,'max_parallel':{'type':'integer','minimum':1,'maximum':8},'context_limit':{'type':'integer','enum':[128000,256000,512000,1000000]}}),
     app_tool('app_list_sessions',{**QUERY,'offset':{'type':'integer','minimum':0},'limit':{'type':'integer','minimum':1,'maximum':100}}),
     app_tool('app_get_session',SESSION_ID,['session_id']),
     app_tool('app_session_activity',SESSION_ID,['session_id']),
@@ -587,9 +597,20 @@ def task_result(row, brief=False, app=False):
 
 def call_tool(name, a):
     if name == 'codex_run':
-        return task_result(jobs.submit(a), brief=True)
+        row=jobs.submit(a)
+        return task_result(row, brief=True)
+    if name == 'codex_workflow_create':
+        data=jobs.create_workflow(a)
+        return text_result(f"已创建 workflow {data['workflow_id']} · revision {data['revision']}",data)
+    if name == 'codex_workflow_read':
+        data=jobs.read_workflow(a['workflow_id'])
+        return text_result(json.dumps(data,ensure_ascii=False,indent=2),data)
+    if name == 'codex_workflow_update':
+        data=jobs.update_workflow(a['workflow_id'],a['expected_revision'],a['patch'])
+        return text_result('已更新 workflow 上下文',data)
     if name == 'codex_run_batch':
-        batch=jobs.submit_batch(a['tasks'],a.get('max_parallel'))
+        tasks=[dict(t,workflow_id=t.get('workflow_id') or a.get('workflow_id')) for t in a['tasks']]
+        batch=jobs.submit_batch(tasks,a.get('max_parallel'))
         detail='\n'.join(f"- {t['id']} · {t['title']} · {t['status']}" for t in batch['tasks'])
         return text_result(f"批次 {batch['batch_id']} · {len(batch['tasks'])} 项 · 最大并发 {batch['max_parallel']}\n{detail}",batch)
     if name == 'codex_review':
@@ -615,6 +636,7 @@ def call_tool(name, a):
         return text_result(json.dumps(data, ensure_ascii=False, indent=2), data)
     if name in ('app_cleanup','codex_cleanup_preview'):
         data = cleanup(jobs, a['task_id'], a.get('confirmation') if name == 'app_cleanup' else None)
+        # Only the panel receives the confirmation token.
         if name == 'codex_cleanup_preview':
             data.pop('confirmation', None)
         return text_result(json.dumps(data, ensure_ascii=False, indent=2), data)
@@ -638,7 +660,7 @@ def call_tool(name, a):
             return text_result('找不到该会话。', error=True)
         return text_result(transcript_text(data)) if name == 'codex_read_session' else text_result('ok', data)
     if name == 'app_save_global_preferences':
-        return text_result('已保存全局偏好', jobs.save_global_preferences(a['model'], a['effort'], a.get('max_parallel',4)))
+        return text_result('已保存全局偏好', jobs.save_global_preferences(a.get('model'), a.get('effort'), a.get('max_parallel'), a.get('context_limit')))
     if name in ('codex_list_models', 'app_models'):
         m = jobs.model_info(a.get('cwd'))
         txt = f"Codex 子代理默认设置: {m['effective']['model']} · {m['effective']['effort']} · 同时最多 {m['global_preference'].get('max_parallel',4)} 项\n" + '\n'.join(
@@ -662,7 +684,7 @@ def handle(msg):
         if method == "initialize":
             result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                       "capabilities": {"tools": {}, "resources": {}},
-                      "serverInfo": {"name": "codex-agent", "version": "0.5.0"}}
+                      "serverInfo": {"name": "codex-agent", "version": "0.6.2"}}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
@@ -681,7 +703,7 @@ def handle(msg):
             return
         if mid is not None:
             send({"jsonrpc": "2.0", "id": mid, "result": result})
-    except Exception as e:
+    except Exception as e:  # noqa
         if mid is not None:
             if method == "tools/call":
                 send({"jsonrpc": "2.0", "id": mid, "result": text_result(f"error: {e}", error=True)})
