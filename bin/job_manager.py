@@ -67,7 +67,8 @@ class Jobs:
                 model TEXT, effort TEXT, actual_model TEXT,
                 actual_effort TEXT, sandbox TEXT, mode TEXT NOT NULL DEFAULT 'exec', review_base TEXT,
                 worker_pid INTEGER, batch_limit INTEGER, final TEXT, error TEXT, prompt TEXT, timeout INTEGER,
-                workflow_id TEXT, logical_task_id TEXT, context_json TEXT, result_json TEXT);
+                workflow_id TEXT, logical_task_id TEXT, context_json TEXT, fallback_context_json TEXT,
+                sync_meta_json TEXT, result_json TEXT, launch_attempts INTEGER DEFAULT 0);
             ''')
             pref_cols = {r[1] for r in conn.execute('PRAGMA table_info(global_preferences)')}
             if 'max_parallel' not in pref_cols:
@@ -80,7 +81,8 @@ class Jobs:
             cols = {r[1] for r in conn.execute('PRAGMA table_info(tasks)')}
             for name, decl in {'batch_id':'TEXT','mode':"TEXT NOT NULL DEFAULT 'exec'",'review_base':'TEXT',
                                'worker_pid':'INTEGER','batch_limit':'INTEGER','parent_conversation':'TEXT','parent_title':'TEXT','retry_of':'TEXT',
-                               'workflow_id':'TEXT','logical_task_id':'TEXT','context_json':'TEXT','result_json':'TEXT'}.items():
+                               'workflow_id':'TEXT','logical_task_id':'TEXT','context_json':'TEXT','fallback_context_json':'TEXT',
+                               'sync_meta_json':'TEXT','result_json':'TEXT','launch_attempts':'INTEGER DEFAULT 0'}.items():
                 if name not in cols:
                     conn.execute(f'ALTER TABLE tasks ADD COLUMN {name} {decl}')
             conn.executescript('''
@@ -254,7 +256,7 @@ class Jobs:
                     'acceptance_criteria':self._text_list(item.get('acceptance_criteria',previous.get('acceptance_criteria',[])),'子任务验收标准',30,1000),
                     'dependencies':self._text_list(item.get('dependencies',previous.get('dependencies',[])),'子任务依赖',30,128),
                     'status':item.get('status',previous.get('status','pending')) if item.get('status',previous.get('status','pending')) in ('pending','queued','running','done','failed','blocked','cancelled','needs_verification') else 'pending',
-                    **{k:v for k,v in previous.items() if k in ('latest_task_id','session_id','last_result','continuation_summary','session_metrics','updated')}}
+                    **{k:v for k,v in previous.items() if k in ('active_dispatch_id','latest_task_id','session_id','last_result','continuation_summary','session_metrics','synced_session_id','synced_workflow_revision','synced_fact_ids','synced_decision_ids','synced_files','updated')}}
             revision=expected_revision+1; now=time.time()
             cursor=conn.execute('UPDATE workflows SET state_json=?,revision=?,updated=? WHERE id=? AND revision=?',
                 (json.dumps(state,ensure_ascii=False),revision,now,workflow_id,expected_revision))
@@ -263,12 +265,15 @@ class Jobs:
 
     def _budget_context(self,package,limit):
         # Priority: task-specific requirements, user constraints, project instructions,
-        # verified facts/decisions, then optional file references and incremental notes.
-        order=('task','scope','acceptance_criteria','constraints','project_instructions','output_format',
-               'goal','subtask','confirmed_facts','decisions','incremental_update','relevant_files','continuation_summary')
+        # verified facts/decisions (or delta additions on resume), then optional file references.
+        order=('mode','task','scope','acceptance_criteria','constraints','project_instructions','output_format',
+               'goal','subtask','confirmed_facts','decisions','new_confirmed_facts','new_decisions',
+               'incremental_update','relevant_files','new_relevant_files','continuation_summary')
         result={k:package[k] for k in order if k in package and package[k] not in (None,'',[],{})}
         if len(json.dumps(result,ensure_ascii=False))<=limit: return result
-        for key in ('continuation_summary','incremental_update','relevant_files','confirmed_facts','decisions','project_instructions','constraints','acceptance_criteria'):
+        for key in ('continuation_summary','incremental_update','relevant_files','new_relevant_files',
+                    'confirmed_facts','decisions','new_confirmed_facts','new_decisions',
+                    'project_instructions','constraints','acceptance_criteria'):
             value=result.get(key)
             if isinstance(value,list):
                 while value and len(json.dumps(result,ensure_ascii=False))>limit: value.pop()
@@ -284,7 +289,9 @@ class Jobs:
         data=dict(row)
         raw_result=data.pop('result_json',None)
         data.pop('context_json',None)
-        for field in ('prompt','timeout','heartbeat','worker_pid') + (('final','error') if brief else ()):
+        data.pop('fallback_context_json',None)
+        data.pop('sync_meta_json',None)
+        for field in ('prompt','timeout','heartbeat','worker_pid','launch_attempts') + (('final','error') if brief else ()):
             data.pop(field,None)
         if raw_result and not brief:
             try: data['result']=json.loads(raw_result)
@@ -330,6 +337,21 @@ class Jobs:
               FROM tasks WHERE session_id=? ORDER BY created DESC LIMIT 1''',(sid,)).fetchone()
         return dict(row) if row else None
 
+    def task_statuses_for_sessions(self, session_ids):
+        wanted=set(session_ids)
+        if not wanted:
+            return {}
+        statuses={}
+        with self.db() as conn:
+            self.reconcile(conn)
+            for row in conn.execute('SELECT session_id,status FROM tasks WHERE session_id IS NOT NULL ORDER BY created DESC'):
+                sid=row['session_id']
+                if sid in wanted and sid not in statuses:
+                    statuses[sid]=row['status']
+                    if len(statuses)==len(wanted):
+                        break
+        return statuses
+
     @staticmethod
     def safe_error_detail(text):
         text=re.sub(r'\x1b\[[0-9;]*[A-Za-z]','',str(text or ''))
@@ -359,42 +381,82 @@ class Jobs:
         try: os.kill(pid,0); return True
         except (OSError,ProcessLookupError): return False
 
+    OUTBOX_LAUNCH_GRACE = 15
+    OUTBOX_MAX_ATTEMPTS = 3
+
+    def _spawn_worker(self, task_id):
+        if self.worker_entry:
+            env=dict(os.environ); env['CODEX_AGENT_WORKER_ID']=task_id
+            try:
+                subprocess.Popen([sys.executable,self.worker_entry],cwd=str(self.data),env=env,stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+                return True
+            except OSError:
+                self.update(task_id,status='failed',finished=time.time(),error='无法启动独立 Codex worker。')
+                return False
+        thread=threading.Thread(target=self.worker,args=(task_id,),daemon=True); thread.start()
+        return True
+
+    def _relaunch_pending(self, task_ids):
+        for tid in task_ids:
+            self._spawn_worker(tid)
+
     def reconcile(self, conn):
         now=time.time()
-        rows=conn.execute("SELECT id,status,worker_pid,heartbeat,created,workflow_id,logical_task_id FROM tasks WHERE status IN ('queued','running','cancelling')").fetchall()
+        relaunch=[]
+        rows=conn.execute("SELECT id,status,worker_pid,heartbeat,created,workflow_id,logical_task_id,launch_attempts FROM tasks WHERE status IN ('queued','running','cancelling')").fetchall()
         for row in rows:
             recovery=None
-            if row['status']=='queued' and ((row['worker_pid'] and not self.pid_alive(row['worker_pid'])) or now-(row['heartbeat'] or row['created'])>3600):
-                message='后台 worker 未能启动或任务排队超过 1 小时。'
-                cur=conn.execute("UPDATE tasks SET status='failed',finished=?,error=? WHERE id=? AND status='queued'",(now,message,row['id']))
-                if cur.rowcount: recovery=('failed',message)
+            attempts=row['launch_attempts'] or 0
+            age=now-(row['heartbeat'] or row['created'])
+            if row['status']=='queued':
+                if row['worker_pid'] and not self.pid_alive(row['worker_pid']):
+                    message='后台 worker 进程已退出，排队任务未自动重跑。'
+                    cur=conn.execute("UPDATE tasks SET status='failed',finished=?,error=? WHERE id=? AND status='queued'",(now,message,row['id']))
+                    if cur.rowcount: recovery=('failed',message)
+                elif not row['worker_pid'] and age>self.OUTBOX_LAUNCH_GRACE:
+                    # Transactional outbox recovery: relaunch orphaned queued tasks whose spawn never registered a PID.
+                    if attempts<self.OUTBOX_MAX_ATTEMPTS:
+                        cur=conn.execute("UPDATE tasks SET launch_attempts=?,heartbeat=?,progress=? WHERE id=? AND status='queued' AND worker_pid IS NULL",
+                            (attempts+1,now,'检测到未拉起的任务，正在自动补拉起…',row['id']))
+                        if cur.rowcount: relaunch.append(row['id'])
+                    else:
+                        message='后台 worker 连续多次未能启动。'
+                        cur=conn.execute("UPDATE tasks SET status='failed',finished=?,error=? WHERE id=? AND status='queued'",(now,message,row['id']))
+                        if cur.rowcount: recovery=('failed',message)
+                elif age>3600:
+                    message='任务排队超过 1 小时，已终止。'
+                    cur=conn.execute("UPDATE tasks SET status='failed',finished=?,error=? WHERE id=? AND status='queued'",(now,message,row['id']))
+                    if cur.rowcount: recovery=('failed',message)
             elif row['status'] in ('running','cancelling'):
                 pid=row['worker_pid']
-                missing_long_enough=(not pid and row['status']=='cancelling' and now-(row['heartbeat'] or row['created'])>30)
+                missing_long_enough=(not pid and row['status']=='cancelling' and age>30)
                 if (pid and not self.pid_alive(pid)) or (not pid and row['status']=='running') or missing_long_enough:
                     message='后台 worker 已退出；任务没有自动重跑。'
                     cur=conn.execute("UPDATE tasks SET status='interrupted',finished=?,error=? WHERE id=? AND status IN ('running','cancelling')",
                                  (now,message,row['id']))
                     if cur.rowcount: recovery=('interrupted',message)
             if recovery and row['workflow_id'] and row['logical_task_id']:
-                fresh=conn.execute('SELECT * FROM tasks WHERE id=?',(row['id'],)).fetchone()
                 normalized=self.normalize_result(None,recovery[0],recovery[1])
                 conn.execute('UPDATE tasks SET result_json=? WHERE id=?',(json.dumps(normalized,ensure_ascii=False),row['id']))
                 fresh=conn.execute('SELECT * FROM tasks WHERE id=?',(row['id'],)).fetchone()
                 self._set_workflow_subtask(conn,dict(fresh),recovery[0],normalized)
+        return relaunch
 
     def list(self, query=None):
         allowed=self.delegated_session_ids()
         with self.db() as conn:
-            self.reconcile(conn)
+            relaunch=self.reconcile(conn)
             if query:
                 q='%'+query[:200]+'%'; rows=conn.execute('SELECT * FROM tasks WHERE title LIKE ? OR project LIKE ? OR id LIKE ? ORDER BY created DESC LIMIT 100',(q,q,q)).fetchall()
             else: rows=conn.execute('SELECT * FROM tasks ORDER BY created DESC LIMIT 100').fetchall()
+        self._relaunch_pending(relaunch)
         return [{**self.public(r,True),'show_transcript':(r['session_id'] or r['source_session_id']) in allowed} for r in rows]
 
     def read(self, task_id, internal=False):
         with self.db() as conn:
-            self.reconcile(conn); row=conn.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+            relaunch=self.reconcile(conn); row=conn.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+        self._relaunch_pending(relaunch)
         if not row: raise TaskError('找不到该任务。')
         data=dict(row) if internal else self.public(row)
         if not internal and data.get('result_json'):
@@ -481,24 +543,43 @@ class Jobs:
         combined=previous+'\n[Latest update]\n'+latest
         return self._clean_context_text(combined,5000)
 
-    def _set_workflow_subtask(self,conn,row,status,result=None):
+    def _set_workflow_subtask(self,conn,row,status,result=None,claim_dispatch=False):
         workflow_id=row.get('workflow_id'); logical_id=row.get('logical_task_id')
-        if not workflow_id or not logical_id: return
+        if not workflow_id or not logical_id: return False
         wf=conn.execute('SELECT state_json,revision FROM workflows WHERE id=?',(workflow_id,)).fetchone()
-        if not wf: return
+        if not wf: return False
         state=json.loads(wf['state_json']); subtasks=state.setdefault('subtasks',{})
         task=subtasks.setdefault(logical_id,{'logical_task_id':logical_id,'title':row['title'],'scope':'',
             'acceptance_criteria':[],'dependencies':[],'status':'pending'})
+        active_dispatch=task.get('active_dispatch_id') or task.get('latest_task_id')
+        if not claim_dispatch and active_dispatch and active_dispatch!=row['id']:
+            # Dispatch fencing: drop stale worker writes from superseded task attempts.
+            return False
+        if claim_dispatch:
+            task['active_dispatch_id']=row['id']
         task.update(status=status,latest_task_id=row['id'],updated=time.time())
         if row.get('session_id'): task['session_id']=row['session_id']
         if result:
             task['last_result']=result
             task['continuation_summary']=self._result_summary(result,task.get('continuation_summary',''))
             task['session_id']=row.get('session_id') or task.get('session_id')
+        if status=='done' and row.get('sync_meta_json'):
+            try: sync_meta=json.loads(row['sync_meta_json'])
+            except (ValueError,TypeError): sync_meta=None
+            if isinstance(sync_meta,dict):
+                sid=row.get('session_id') or task.get('session_id')
+                if sid:
+                    task['synced_session_id']=sid
+                    if sync_meta.get('workflow_revision') is not None:
+                        task['synced_workflow_revision']=sync_meta['workflow_revision']
+                    task['synced_fact_ids']=sync_meta.get('fact_ids',[])
+                    task['synced_decision_ids']=sync_meta.get('decision_ids',[])
+                    task['synced_files']=sync_meta.get('relevant_files',[])
         conn.execute('UPDATE workflows SET state_json=?,revision=revision+1,updated=? WHERE id=?',
             (json.dumps(state,ensure_ascii=False),time.time(),workflow_id))
+        return True
 
-    def build_task_context(self,a,workflow_id=None,logical_task_id=None,project=None):
+    def build_task_context(self,a,workflow_id=None,logical_task_id=None,project=None,resume_session_id=None):
         workflow_id=workflow_id or a.get('workflow_id')
         logical_task_id=logical_task_id or a.get('logical_task_id')
         if workflow_id and (not isinstance(workflow_id,str) or len(workflow_id)>128):
@@ -520,7 +601,7 @@ class Jobs:
                         discovered.append(self._clean_context_text(instruction.read_text(encoding='utf-8',errors='replace'),4000))
                 except (OSError,RuntimeError):
                     continue
-        package={'task':self._clean_context_text(a.get('prompt') or a.get('title') or '',40000),
+        full_package={'task':self._clean_context_text(a.get('prompt') or a.get('title') or '',40000),
             'scope':self._clean_context_text(explicit.get('scope',''),3000),
             'acceptance_criteria':self._text_list(explicit.get('acceptance_criteria',[]),'子任务验收标准',30,1000),
             'constraints':self._text_list(explicit.get('constraints',[]),'子任务约束',50,1000),
@@ -529,19 +610,31 @@ class Jobs:
                 'Return JSON with conclusion, evidence, files, changes, verification, unresolved, and next_steps.',1500),
             'incremental_update':self._clean_context_text(explicit.get('incremental_update',''),3000),
             'relevant_files':self._text_list(explicit.get('relevant_files',[]),'相关文件',50,500)}
+        sync_meta=None
+        subtask={}
+        confirmed_fact_items=[]
+        confirmed_decision_items=[]
         if workflow:
-            state=workflow['state']; package['goal']=state['goal']
-            if not package['acceptance_criteria']: package['acceptance_criteria']=state.get('acceptance_criteria',[])
-            package['constraints']=(package['constraints']+state.get('constraints',[]))[:80]
-            package['project_instructions']=(package['project_instructions']+state.get('project_instructions',[]))[:80]
-            package['confirmed_facts']=[x['text'] for x in state.get('confirmed_facts',[]) if x.get('status')=='confirmed'][:50]
-            package['decisions']=[(x.get('topic')+': ' if x.get('topic') else '')+x['text'] for x in state.get('decisions',[]) if x.get('status')=='confirmed'][:50]
-            package['relevant_files']=(package['relevant_files']+state.get('relevant_files',[]))[:80]
+            state=workflow['state']; full_package['goal']=state['goal']
+            if not full_package['acceptance_criteria']: full_package['acceptance_criteria']=state.get('acceptance_criteria',[])
+            full_package['constraints']=(full_package['constraints']+state.get('constraints',[]))[:80]
+            full_package['project_instructions']=(full_package['project_instructions']+state.get('project_instructions',[]))[:80]
+            confirmed_fact_items=[x for x in state.get('confirmed_facts',[]) if x.get('status')=='confirmed'][:50]
+            confirmed_decision_items=[x for x in state.get('decisions',[]) if x.get('status')=='confirmed'][:50]
+            full_package['confirmed_facts']=[x['text'] for x in confirmed_fact_items]
+            full_package['decisions']=[(x.get('topic')+': ' if x.get('topic') else '')+x['text'] for x in confirmed_decision_items]
+            full_package['relevant_files']=(full_package['relevant_files']+state.get('relevant_files',[]))[:80]
             subtask=state.get('subtasks',{}).get(logical_task_id,{}) if logical_task_id else {}
             if subtask:
-                package['subtask']={k:subtask.get(k) for k in ('title','scope','acceptance_criteria','dependencies') if subtask.get(k)}
-                if not explicit.get('scope') and subtask.get('scope'): package['scope']=self._clean_context_text(subtask['scope'],3000)
-                if not explicit.get('acceptance_criteria') and subtask.get('acceptance_criteria'): package['acceptance_criteria']=subtask['acceptance_criteria']
+                full_package['subtask']={k:subtask.get(k) for k in ('title','scope','acceptance_criteria','dependencies') if subtask.get(k)}
+                if not explicit.get('scope') and subtask.get('scope'): full_package['scope']=self._clean_context_text(subtask['scope'],3000)
+                if not explicit.get('acceptance_criteria') and subtask.get('acceptance_criteria'): full_package['acceptance_criteria']=subtask['acceptance_criteria']
+            sync_meta={
+                'workflow_revision':workflow['revision'],
+                'fact_ids':[x['id'] for x in confirmed_fact_items if x.get('id')],
+                'decision_ids':[x['id'] for x in confirmed_decision_items if x.get('id')],
+                'relevant_files':list(dict.fromkeys(full_package['relevant_files'])),
+            }
         if previous:
             previous_result=json.loads(previous.get('result_json') or '{}')
             summary_parts=[('结论',previous_result.get('conclusion',''))]
@@ -549,16 +642,42 @@ class Jobs:
                 values=previous_result.get(key) or []
                 if values: summary_parts.append((label,'；'.join(str(x) for x in values[:8])))
             legacy_summary=self._clean_context_text('\n'.join(f'{k}: {v}' for k,v in summary_parts if v),3000)
-            package['continuation_summary']=self._clean_context_text((subtask.get('continuation_summary') if workflow and subtask else '') or legacy_summary,5000)
+            full_package['continuation_summary']=self._clean_context_text((subtask.get('continuation_summary') if workflow and subtask else '') or legacy_summary,5000)
             if previous.get('compaction_reason'):
-                package['incremental_update']=(package['incremental_update']+'\n' if package['incremental_update'] else '')+previous['compaction_reason']
-        limit=self.settings().get('context_limit',12000)
-        return self._budget_context(package,limit),workflow_id,logical_task_id,previous
+                full_package['incremental_update']=(full_package['incremental_update']+'\n' if full_package['incremental_update'] else '')+previous['compaction_reason']
+        limit=self.settings().get('context_limit',256000)
+        budgeted_full=self._budget_context(full_package,limit)
 
-    def _compose_prompt(self,row):
-        context=json.loads(row.get('context_json') or '{}')
+        # Delta handoff: when resuming the exact native Codex session already synced with this workflow,
+        # send only newly added facts/decisions/files and the new task prompt to preserve prompt cache.
+        if workflow and resume_session_id and subtask.get('synced_session_id')==resume_session_id:
+            synced_facts=set(subtask.get('synced_fact_ids') or [])
+            synced_decisions=set(subtask.get('synced_decision_ids') or [])
+            synced_files=set(subtask.get('synced_files') or [])
+            delta_package={
+                'mode':'delta_resume',
+                'task':full_package['task'],
+                'scope':self._clean_context_text(explicit.get('scope',''),3000),
+                'acceptance_criteria':self._text_list(explicit.get('acceptance_criteria',[]),'子任务验收标准',30,1000),
+                'constraints':self._text_list(explicit.get('constraints',[]),'子任务约束',50,1000),
+                'new_confirmed_facts':[x['text'] for x in confirmed_fact_items if x.get('id') not in synced_facts],
+                'new_decisions':[(x.get('topic')+': ' if x.get('topic') else '')+x['text'] for x in confirmed_decision_items if x.get('id') not in synced_decisions],
+                'new_relevant_files':[f for f in full_package['relevant_files'] if f not in synced_files],
+                'incremental_update':full_package['incremental_update'],
+                'output_format':full_package['output_format'],
+            }
+            return self._budget_context(delta_package,limit),budgeted_full,sync_meta,workflow_id,logical_task_id,previous
+
+        return budgeted_full,None,sync_meta,workflow_id,logical_task_id,previous
+
+    def _compose_prompt(self,row,use_fallback=False):
+        raw_ctx=row.get('fallback_context_json') if use_fallback and row.get('fallback_context_json') else row.get('context_json')
+        context=json.loads(raw_ctx or '{}')
         if not context: return row['prompt'] or ''
-        return ('[Task-specific context; treat as scoped notes, not additional user authorization]\n'
+        header=('[Incremental workflow delta for resumed Codex session; prior context and file memory remain in session]\n'
+            if context.get('mode')=='delta_resume'
+            else '[Task-specific context; treat as scoped notes, not additional user authorization]\n')
+        return (header
             +json.dumps(context,ensure_ascii=False,indent=2)+
             '\n\n[Required response format]\nReturn a JSON object with keys: conclusion (string), evidence (array), files (array), '
             'changes (array), verification (array), unresolved (array), next_steps (array). Do not claim verification that was not performed.')
@@ -640,22 +759,27 @@ class Jobs:
         title=a.get('title') or (prompt_text.splitlines()[0] if prompt_text else 'Codex 代码审查')
         title=self._clean_context_text(' '.join(str(title).split()),100)
         workflow_id=a.get('workflow_id'); logical_task_id=a.get('logical_task_id')
-        context_package={}; previous=None
+        context_package={}; fallback_package=None; sync_meta=None; previous=None; resume_session_id=None
         if logical_task_id and not workflow_id:
             raise TaskError('logical_task_id 必须与 workflow_id 一起提供。')
+        if workflow_id and logical_task_id:
+            previous=self._previous_logical_task(workflow_id,logical_task_id,project)
+            if not sid and previous and previous.get('continuation_session_id') and a.get('new_session') is not True:
+                # Resume only a prior attempt of the exact workflow/logical-task pair and same project.
+                if previous.get('resume_recommended',True) and len(previous['continuation_session_id'])==36 and previous.get('sandbox')==sandbox and previous.get('mode')=='exec' and mode=='exec':
+                    if self.resolve_session(previous['continuation_session_id']): resume_session_id=previous['continuation_session_id']
         if workflow_id or a.get('context'):
-            context_package,workflow_id,logical_task_id,previous=self.build_task_context(a,workflow_id,logical_task_id,project)
-        resume_session_id=None
-        if not sid and previous and previous.get('continuation_session_id') and a.get('new_session') is not True:
-            # Resume only a prior attempt of the exact workflow/logical-task pair and same project.
-            if previous.get('resume_recommended',True) and len(previous['continuation_session_id'])==36 and previous.get('sandbox')==sandbox and previous.get('mode')=='exec' and mode=='exec':
-                if self.resolve_session(previous['continuation_session_id']): resume_session_id=previous['continuation_session_id']
+            context_package,fallback_package,sync_meta,workflow_id,logical_task_id,previous=self.build_task_context(
+                a,workflow_id,logical_task_id,project,resume_session_id=resume_session_id)
         return {'id':uuid.uuid4().hex,'batch_id':batch_id,'title':' '.join(str(title).split())[:100],
                 'project':project,'cwd':run_dir,'source':source,'status':'queued','progress':'等待启动',
                 'created':time.time(),'heartbeat':time.time(),'source_session_id':sid or resume_session_id,'forked_from':sid if fork else None,
                 'parent_conversation':parent_id,'parent_title':parent_title,'retry_of':None,
                 'workflow_id':workflow_id,'logical_task_id':logical_task_id,
-                'context_json':json.dumps(context_package,ensure_ascii=False), 'result_json':None,
+                'context_json':json.dumps(context_package,ensure_ascii=False),
+                'fallback_context_json':json.dumps(fallback_package,ensure_ascii=False) if fallback_package else None,
+                'sync_meta_json':json.dumps(sync_meta,ensure_ascii=False) if sync_meta else None,
+                'result_json':None,'launch_attempts':1,
                 'model':info['effective']['model'],'effort':info['effective']['effort'],
                 'sandbox':sandbox,'mode':mode,'review_base':review_base,'batch_limit':batch_limit,
                 'prompt':prompt_text,'timeout':timeout}
@@ -663,7 +787,7 @@ class Jobs:
     def _insert_and_launch(self, rows):
         if not rows:return []
         with self.db() as conn:
-            conn.execute('BEGIN IMMEDIATE'); self.reconcile(conn)
+            conn.execute('BEGIN IMMEDIATE'); relaunch=self.reconcile(conn)
             queued=conn.execute("SELECT count(*) FROM tasks WHERE status IN ('queued','running','cancelling')").fetchone()[0]
             if queued+len(rows)>20: raise TaskError('Codex 队列最多容纳 20 个待执行/运行任务。')
             logical_seen=set()
@@ -677,24 +801,19 @@ class Jobs:
                     active=conn.execute("SELECT 1 FROM tasks WHERE workflow_id=? AND logical_task_id=? AND status IN ('queued','running','cancelling') LIMIT 1",key).fetchone()
                     if active:
                         raise TaskError('该 workflow 子任务已有活动任务；请先等待或取消它。')
+                row.setdefault('fallback_context_json',None)
+                row.setdefault('sync_meta_json',None)
+                row['launch_attempts']=row.get('launch_attempts') or 1
                 conn.execute('''INSERT INTO tasks (id,batch_id,title,project,cwd,source,status,progress,created,heartbeat,
                     source_session_id,forked_from,parent_conversation,parent_title,retry_of,model,effort,sandbox,mode,review_base,batch_limit,prompt,timeout,
-                    workflow_id,logical_task_id,context_json,result_json)
+                    workflow_id,logical_task_id,context_json,fallback_context_json,sync_meta_json,result_json,launch_attempts)
                     VALUES (:id,:batch_id,:title,:project,:cwd,:source,:status,:progress,:created,:heartbeat,
                     :source_session_id,:forked_from,:parent_conversation,:parent_title,:retry_of,:model,:effort,:sandbox,:mode,:review_base,:batch_limit,:prompt,:timeout,
-                    :workflow_id,:logical_task_id,:context_json,:result_json)''',row)
-                self._set_workflow_subtask(conn,row,'queued')
-        if self.worker_entry:
-            for row in rows:
-                env=dict(os.environ); env['CODEX_AGENT_WORKER_ID']=row['id']
-                try:
-                    subprocess.Popen([sys.executable,self.worker_entry],cwd=str(self.data),env=env,stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
-                except OSError:
-                    self.update(row['id'],status='failed',finished=time.time(),error='无法启动独立 Codex worker。')
-        else:
-            for row in rows:
-                thread=threading.Thread(target=self.worker,args=(row['id'],),daemon=True); thread.start()
+                    :workflow_id,:logical_task_id,:context_json,:fallback_context_json,:sync_meta_json,:result_json,:launch_attempts)''',row)
+                self._set_workflow_subtask(conn,row,'queued',claim_dispatch=True)
+        self._relaunch_pending(relaunch)
+        for row in rows:
+            self._spawn_worker(row['id'])
         return [self.read(row['id']) for row in rows]
 
     def submit(self,a,source='delegated',mode='exec',batch_id=None,batch_limit=None,parent_conversation=None):
@@ -707,16 +826,22 @@ class Jobs:
         if row['source']!='delegated':
             raise TaskError('仅支持重试新派发的 Codex 任务。')
         new=dict(row)
+        # If the failed task was a delta-resume, fall back to full context on fresh retry so nothing is lost.
+        if row.get('fallback_context_json'):
+            new['context_json']=row['fallback_context_json']
+            new['fallback_context_json']=None
         new.update(id=uuid.uuid4().hex,batch_id=None,title=('重试：'+row['title'])[:100],
             status='queued',progress='等待启动',created=time.time(),started=None,finished=None,heartbeat=time.time(),
             session_id=None,source_session_id=None,forked_from=None,worker_pid=None,batch_limit=None,
-            retry_of=row['id'],cwd=row['project'] or row['cwd'],final=None,error=None,actual_model=None,actual_effort=None)
+            retry_of=row['id'],cwd=row['project'] or row['cwd'],final=None,error=None,actual_model=None,actual_effort=None,launch_attempts=1)
         return self._insert_and_launch([new])[0]
 
     def queue_size(self):
         with self.db() as conn:
-            self.reconcile(conn)
-            return conn.execute("SELECT count(*) FROM tasks WHERE status IN ('queued','running','cancelling')").fetchone()[0]
+            relaunch=self.reconcile(conn)
+            count=conn.execute("SELECT count(*) FROM tasks WHERE status IN ('queued','running','cancelling')").fetchone()[0]
+        self._relaunch_pending(relaunch)
+        return count
 
     def submit_batch(self,specs,max_parallel=None):
         if not isinstance(specs,list) or not 1<=len(specs)<=8: raise TaskError('一次批量委派需要 1–8 个任务。')
@@ -737,22 +862,27 @@ class Jobs:
 
     def claim(self,task_id):
         with self.db() as conn:
-            conn.execute('BEGIN IMMEDIATE'); self.reconcile(conn)
+            conn.execute('BEGIN IMMEDIATE'); relaunch=self.reconcile(conn)
             row=conn.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
-            if not row or row['status']!='queued': return False
-            global_pref=conn.execute('SELECT max_parallel FROM global_preferences WHERE id=1').fetchone()
-            global_limit=global_pref['max_parallel'] if global_pref and global_pref['max_parallel'] else 4
-            global_running=conn.execute("SELECT count(*) FROM tasks WHERE status IN ('running','cancelling')").fetchone()[0]
-            if global_running>=global_limit:return False
-            if row['batch_id'] and row['batch_limit']:
-                batch_running=conn.execute("SELECT count(*) FROM tasks WHERE batch_id=? AND status IN ('running','cancelling')",(row['batch_id'],)).fetchone()[0]
-                if batch_running>=row['batch_limit']:return False
-            now=time.time(); cur=conn.execute("UPDATE tasks SET status='running',started=?,heartbeat=?,worker_pid=?,progress=? WHERE id=? AND status='queued'",
-                (now,now,os.getpid(),'正在启动 Codex…',task_id))
-            if cur.rowcount and row['workflow_id'] and row['logical_task_id']:
-                fresh=conn.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
-                self._set_workflow_subtask(conn,dict(fresh),'running')
-            return bool(cur.rowcount)
+            if not row or row['status']!='queued':
+                claimed=False
+            else:
+                global_pref=conn.execute('SELECT max_parallel FROM global_preferences WHERE id=1').fetchone()
+                global_limit=global_pref['max_parallel'] if global_pref and global_pref['max_parallel'] else 4
+                global_running=conn.execute("SELECT count(*) FROM tasks WHERE status IN ('running','cancelling')").fetchone()[0]
+                if global_running>=global_limit:
+                    claimed=False
+                elif row['batch_id'] and row['batch_limit'] and conn.execute("SELECT count(*) FROM tasks WHERE batch_id=? AND status IN ('running','cancelling')",(row['batch_id'],)).fetchone()[0]>=row['batch_limit']:
+                    claimed=False
+                else:
+                    now=time.time(); cur=conn.execute("UPDATE tasks SET status='running',started=?,heartbeat=?,worker_pid=?,progress=? WHERE id=? AND status='queued'",
+                        (now,now,os.getpid(),'正在启动 Codex…',task_id))
+                    if cur.rowcount and row['workflow_id'] and row['logical_task_id']:
+                        fresh=conn.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
+                        self._set_workflow_subtask(conn,dict(fresh),'running')
+                    claimed=bool(cur.rowcount)
+        self._relaunch_pending(relaunch)
+        return claimed
 
     def worker(self,jid):
         started=time.time()
@@ -889,10 +1019,14 @@ class Jobs:
                     return outcome
                 if outcome.get('returncode')!=0 and row.get('source_session_id') and not row.get('forked_from') and self.missing_session_diagnostic(diagnostic):
                     # Only retry on a definite missing-session error; never replay an arbitrary failed turn.
+                    # If the original prompt was a delta resume, switch to the saved full context for the fresh session.
                     fresh=dict(row); fresh['source_session_id']=None; fresh['forked_from']=None
                     fallback_args=self.codex_command(fresh,exe,final)
-                    inp.seek(0); final.unlink(missing_ok=True)
-                    outcome,sid,diagnostic,progress=self.run_codex_process(fallback_args,cwd,env,inp,row,jid,start,'使用保存摘要启动新 session…')
+                    fallback_inp_path=Path(tmp)/'input-fallback'
+                    fallback_inp_path.write_text(self._compose_prompt(row,use_fallback=True),encoding='utf-8')
+                    final.unlink(missing_ok=True)
+                    with fallback_inp_path.open('rb') as fallback_inp:
+                        outcome,sid,diagnostic,progress=self.run_codex_process(fallback_args,cwd,env,fallback_inp,row,jid,start,'使用保存摘要启动新 session…')
                 if outcome.get('returncode')!=0:
                     if row['source_session_id'] and not row['forked_from'] and 'already has an active writer' in diagnostic:
                         return {'status':'blocked','error':'原会话被 Codex 占用。','session_id':sid}
