@@ -168,7 +168,8 @@ class SidebarStaticTests(unittest.TestCase):
         self.assertIn('codex_retry_task', html)
         self.assertIn('batch-items', html)
         self.assertIn('id="contextLimit"', html)
-        self.assertIn('id="globalPrefs" open', html)
+        self.assertIn('id="globalPrefs"', html)
+        self.assertIn('id="prefsSummaryBadge"', html)
         self.assertIn('id="globalModel"',html)
         self.assertIn('id="globalEffort"',html)
         self.assertIn("renderGlobalPreferences(r.structuredContent)",html)
@@ -181,7 +182,7 @@ class SidebarStaticTests(unittest.TestCase):
         self.assertIn('codex_retry_task', tool_names)
         self.assertTrue({'codex_workflow_create','codex_workflow_read','codex_workflow_update'} <= tool_names)
         self.assertEqual(tool_by_name['app_save_global_preferences']['inputSchema']['properties']['context_limit']['enum'],[128000,256000,512000,1000000])
-        self.assertTrue((ROOT/'app'/'history.html').read_text().split('id="globalPrefs"',1)[1].split('>',1)[0].strip().endswith('open'))
+        self.assertEqual(tool_by_name['app_list_sessions']['inputSchema']['properties']['status_filter']['enum'],['all','active','done','issue'])
         self.assertIn('workflow_id', tool_by_name['codex_run_batch']['inputSchema']['properties'])
         self.assertNotIn('app_send', tool_names)
 
@@ -525,6 +526,129 @@ class JsonlSessionIdTests(unittest.TestCase):
                     dict(os.environ),inp,internal,saved['id'],time.time(),'starting')
             self.assertEqual(result['status'],'done')
             self.assertEqual(sid,'55555555-5555-4555-8555-555555555555')
+
+
+class OrchestrationReliabilityV070Tests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(); self.data=Path(self.temp.name)
+        self.project=self.data/'project'; self.project.mkdir()
+        self.valid_sessions=set()
+        self.jobs=Jobs(self.data,lambda:{'models':[{'slug':'m','efforts':['low']}],'default':'m','effort':'low'},
+            lambda:'codex',lambda sid:str(self.project) if sid in self.valid_sessions else None,
+            lambda *_:{},parent_context=lambda:{'id':'c','title':'parent'})
+
+    def tearDown(self): self.temp.cleanup()
+
+    def test_dispatch_fencing_blocks_stale_worker_overwrite(self):
+        wf=self.jobs.create_workflow({'goal':'Build parser'})
+        row1=self.jobs._prepare({'prompt':'First attempt','cwd':str(self.project),'workflow_id':wf['workflow_id'],'logical_task_id':'parser'})
+        with patch('job_manager.threading.Thread'):
+            self.jobs._insert_and_launch([row1])
+        # Mark first dispatch as interrupted so a fresh retry dispatch supersedes it.
+        self.jobs.finish_task(row1['id'],{'status':'interrupted','error':'worker died'})
+        with patch('job_manager.threading.Thread'):
+            row2=self.jobs.retry(row1['id'])
+        self.jobs.finish_task(row2['id'],{'status':'done','final':'{"conclusion":"Fresh dispatch B won","evidence":[],"files":[],"changes":[],"verification":[],"unresolved":[],"next_steps":[]}',
+            'session_id':'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'})
+        # Stale worker from dispatch A wakes up late and calls finish_task.
+        self.jobs.finish_task(row1['id'],{'status':'done','final':'{"conclusion":"Stale dispatch A output","evidence":[],"files":[],"changes":[],"verification":[],"unresolved":[],"next_steps":[]}',
+            'session_id':'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'})
+        sub=self.jobs.read_workflow(wf['workflow_id'])['state']['subtasks']['parser']
+        self.assertEqual(sub['active_dispatch_id'],row2['id'])
+        self.assertEqual(sub['latest_task_id'],row2['id'])
+        self.assertEqual(sub['session_id'],'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+        self.assertEqual(sub['last_result']['conclusion'],'Fresh dispatch B won')
+        self.assertNotIn('Stale dispatch A',sub.get('continuation_summary',''))
+
+    def test_delta_resume_sends_only_new_facts_and_falls_back_on_missing_session(self):
+        sid='cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+        self.valid_sessions.add(sid)
+        wf=self.jobs.create_workflow({'goal':'Refactor auth','confirmed_facts':['Fact 1: JWT uses RS256'],'relevant_files':['auth.py']})
+        row1=self.jobs._prepare({'prompt':'Step 1 inspect auth','cwd':str(self.project),'workflow_id':wf['workflow_id'],'logical_task_id':'auth'})
+        with patch('job_manager.threading.Thread'):
+            self.jobs._insert_and_launch([row1])
+        self.jobs.finish_task(row1['id'],{'status':'done','session_id':sid,'final':'{"conclusion":"Auth inspected","evidence":[],"files":["auth.py"],"changes":[],"verification":[],"unresolved":[],"next_steps":[]}'})
+
+        # Add a new fact + decision to the workflow before resuming the same logical task.
+        current_wf=self.jobs.read_workflow(wf['workflow_id'])
+        self.jobs.update_workflow(wf['workflow_id'],current_wf['revision'],{
+            'confirmed_facts_add':['Fact 2: Refresh tokens rotate on use'],
+            'decisions_add':[{'topic':'expiry','text':'Set access TTL to 15m'}],
+            'relevant_files':['auth.py','refresh.py'],
+        })
+        row2=self.jobs._prepare({'prompt':'Step 2 check refresh flow','cwd':str(self.project),'workflow_id':wf['workflow_id'],'logical_task_id':'auth'})
+        self.assertEqual(row2['source_session_id'],sid)
+        delta_ctx=__import__('json').loads(row2['context_json'])
+        fallback_ctx=__import__('json').loads(row2['fallback_context_json'])
+        # Delta payload should omit already-synced goal & Fact 1, sending only Fact 2 + new decision + new file.
+        self.assertEqual(delta_ctx.get('mode'),'delta_resume')
+        self.assertNotIn('goal',delta_ctx)
+        self.assertEqual(delta_ctx.get('new_confirmed_facts'),['Fact 2: Refresh tokens rotate on use'])
+        self.assertEqual(delta_ctx.get('new_decisions'),['expiry: Set access TTL to 15m'])
+        self.assertEqual(delta_ctx.get('new_relevant_files'),['refresh.py'])
+        # Fallback payload preserves full context for missing-session rollover!
+        self.assertEqual(fallback_ctx.get('goal'),'Refactor auth')
+        self.assertIn('Fact 1: JWT uses RS256',fallback_ctx.get('confirmed_facts',[]))
+        self.assertIn('Incremental workflow delta',self.jobs._compose_prompt(row2,use_fallback=False))
+        self.assertIn('Task-specific context',self.jobs._compose_prompt(row2,use_fallback=True))
+
+    def test_outbox_relaunches_orphaned_queued_task_and_caps_attempts(self):
+        row=self.jobs._prepare({'prompt':'Queued job','cwd':str(self.project)})
+        with patch('job_manager.threading.Thread'):
+            self.jobs._insert_and_launch([row])
+        # Simulate crash between DB commit and worker PID registration (> OUTBOX_LAUNCH_GRACE ago).
+        stale_ts=time.time()-30
+        with self.jobs.db() as conn:
+            conn.execute('UPDATE tasks SET heartbeat=?,created=?,worker_pid=NULL,launch_attempts=1 WHERE id=?',(stale_ts,stale_ts,row['id']))
+        spawned=[]
+        with patch.object(self.jobs,'_spawn_worker',side_effect=lambda tid: spawned.append(tid) or True):
+            r1=self.jobs.read(row['id'],internal=True)
+        self.assertEqual(spawned,[row['id']])
+        self.assertEqual(r1['status'],'queued')
+        self.assertEqual(r1['launch_attempts'],2)
+
+        # Once max attempts are exhausted and still no PID after grace period, fail promptly instead of waiting 1h.
+        with self.jobs.db() as conn:
+            conn.execute('UPDATE tasks SET heartbeat=?,worker_pid=NULL,launch_attempts=? WHERE id=?',
+                (time.time()-30,self.jobs.OUTBOX_MAX_ATTEMPTS,row['id']))
+        r2=self.jobs.read(row['id'])
+        self.assertEqual(r2['status'],'failed')
+        self.assertIn('未能启动',r2['error'])
+
+    def test_batch_status_surfaces_unresolved_questions(self):
+        from operations import batch_status
+        with patch('job_manager.threading.Thread'):
+            batch=self.jobs.submit_batch([{'prompt':'Check API','title':'API check','cwd':str(self.project)}],max_parallel=1)
+        tid=batch['tasks'][0]['id']
+        self.jobs.finish_task(tid,{'status':'done','final':'{"conclusion":"Mostly done","evidence":[],"files":[],"changes":[],"verification":[],"unresolved":["Confirm pagination default limit"],"next_steps":[]}'})
+        summary=batch_status(self.jobs,batch['batch_id'],include_results=False)
+        self.assertEqual(summary['tasks'][0]['unresolved'],['Confirm pagination default limit'])
+
+    def test_list_delegated_sessions_returns_stable_global_counts_and_backend_filter(self):
+        import codex_server
+        s1,s2,s3='11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222','33333333-3333-4333-8333-333333333333'
+        files={}
+        now=time.time()
+        for idx,(sid,status) in enumerate([(s1,'done'),(s2,'done'),(s3,'failed')]):
+            row=self.jobs._prepare({'prompt':f'Task {idx}','cwd':str(self.project)})
+            with patch('job_manager.threading.Thread'):
+                self.jobs._insert_and_launch([row])
+            self.jobs.finish_task(row['id'],{'status':status,'session_id':sid,'error':'boom' if status=='failed' else None})
+            p=self.data/f'{sid}.jsonl'
+            p.write_text('{"type":"session_meta","payload":{"id":"'+sid+'","cwd":"'+str(self.project)+'"}}\n',encoding='utf-8')
+            os.utime(p,(now-idx*10,now-idx*10))
+            files[sid]=(str(p),False)
+        with patch.object(codex_server,'jobs',self.jobs), \
+             patch.object(codex_server,'locate_many',return_value=files), \
+             patch.object(codex_server,'thread_names',return_value={}):
+            page1=codex_server.list_delegated_sessions(offset=0,limit=1,status_filter='all')
+            page2=codex_server.list_delegated_sessions(offset=1,limit=1,status_filter='all')
+            issues=codex_server.list_delegated_sessions(offset=0,limit=1,status_filter='issue')
+        self.assertEqual(page1['status_counts'],{'all':3,'active':0,'done':2,'issue':1})
+        self.assertEqual(page2['status_counts'],page1['status_counts'])
+        self.assertEqual(issues['status_counts'],page1['status_counts'])
+        self.assertEqual(issues['total'],1)
+        self.assertEqual(issues['sessions'][0]['id'],s3)
 
 
 if __name__ == '__main__':
