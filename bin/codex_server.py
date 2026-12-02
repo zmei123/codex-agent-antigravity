@@ -281,9 +281,20 @@ def locate(session_id):
     return locate_many([session_id]).get(session_id,(None,False))
 
 
-def list_delegated_sessions(query=None,offset=0,limit=20):
+def session_status_bucket(status):
+    if status in ('running', 'queued', 'cancelling'):
+        return 'active'
+    if status in ('failed', 'blocked', 'interrupted', 'aborted'):
+        return 'issue'
+    return 'done'
+
+
+def list_delegated_sessions(query=None,offset=0,limit=20,status_filter='all'):
+    empty_counts={'all':0,'active':0,'done':0,'issue':0}
+    if status_filter not in ('all','active','done','issue'):
+        status_filter='all'
     ids=jobs.delegated_session_ids()
-    if not ids: return {'sessions':[],'total':0,'next_offset':None}
+    if not ids: return {'sessions':[],'total':0,'next_offset':None,'status_counts':empty_counts}
     locations=locate_many(ids)
     candidates=[]
     for sid,(f,archived) in locations.items():
@@ -305,9 +316,18 @@ def list_delegated_sessions(query=None,offset=0,limit=20):
             taskError=task.get('error'),taskFailureCategory=jobs.failure_category(status,task.get('error')),
             taskFinished=task.get('finished'),retryOf=task.get('retry_of'))
         return session
+    status_counts=dict(empty_counts)
     if not query:
-        total=len(candidates)
-        selected=candidates[offset:offset+limit]
+        statuses=jobs.task_statuses_for_sessions(sid for _,sid,_,_ in candidates)
+        filtered=[]
+        for item in candidates:
+            bucket=session_status_bucket(statuses.get(item[1]))
+            status_counts['all']+=1
+            status_counts[bucket]+=1
+            if status_filter=='all' or bucket==status_filter:
+                filtered.append(item)
+        total=len(filtered)
+        selected=filtered[offset:offset+limit]
         sessions=[]
         for _,sid,f,archived in selected:
             try: sessions.append(make_session(sid,f,archived))
@@ -319,10 +339,15 @@ def list_delegated_sessions(query=None,offset=0,limit=20):
             except OSError: continue
             haystack=' '.join(str(session.get(k) or '') for k in ('title','cwd','id','parentConversationTitle',
                 'delegatedTaskTitle','taskStatus','taskProgress','taskError','delegatedBatchId'))
-            if q in haystack.lower(): matches.append(session)
+            if q in haystack.lower():
+                bucket=session_status_bucket(session.get('taskStatus') or session.get('status'))
+                status_counts['all']+=1
+                status_counts[bucket]+=1
+                if status_filter=='all' or bucket==status_filter:
+                    matches.append(session)
         total=len(matches)
         sessions=matches[offset:offset+limit]
-    return {'sessions':sessions,'total':total,'next_offset':offset+limit if offset+limit<total else None}
+    return {'sessions':sessions,'total':total,'next_offset':offset+limit if offset+limit<total else None,'status_counts':status_counts}
 
 
 def session_activity(sid):
@@ -578,7 +603,7 @@ TOOLS = [
     app_tool('app_diagnose', {'cwd':STR}),
     app_tool('app_models',{}),
     app_tool('app_save_global_preferences',{'model':STR,'effort':STR,'max_parallel':{'type':'integer','minimum':1,'maximum':8},'context_limit':{'type':'integer','enum':[128000,256000,512000,1000000]}}),
-    app_tool('app_list_sessions',{**QUERY,'offset':{'type':'integer','minimum':0},'limit':{'type':'integer','minimum':1,'maximum':100}}),
+    app_tool('app_list_sessions',{**QUERY,'offset':{'type':'integer','minimum':0},'limit':{'type':'integer','minimum':1,'maximum':100},'status_filter':{'type':'string','enum':['all','active','done','issue']}}),
     app_tool('app_get_session',SESSION_ID,['session_id']),
     app_tool('app_session_activity',SESSION_ID,['session_id']),
 ]
@@ -678,7 +703,7 @@ def call_tool(name, a):
             f"- {x['slug']} · {x['name']} · {','.join(x['efforts'])}" for x in m['models'])
         return text_result(txt, m)
     if name == 'app_list_sessions':
-        return text_result('Codex delegated sessions', {**list_delegated_sessions(a.get('query'),a.get('offset',0),a.get('limit',20)), 'batches': batch_notices(jobs)})
+        return text_result('Codex delegated sessions', {**list_delegated_sessions(a.get('query'),a.get('offset',0),a.get('limit',20),a.get('status_filter','all')), 'batches': batch_notices(jobs)})
     raise ValueError('unknown tool ' + name)
 
 
@@ -695,7 +720,7 @@ def handle(msg):
         if method == "initialize":
             result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                       "capabilities": {"tools": {}, "resources": {}},
-                      "serverInfo": {"name": "codex-agent", "version": "0.6.2"}}
+                      "serverInfo": {"name": "codex-agent", "version": "0.7.0"}}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
