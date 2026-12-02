@@ -32,18 +32,23 @@ def batch_status(jobs, batch_id, include_results=False):
     if not isinstance(batch_id, str) or not ID.fullmatch(batch_id):
         raise TaskError('请提供完整批次 ID。')
     with jobs.db() as conn:
-        jobs.reconcile(conn)
+        relaunch = jobs.reconcile(conn)
         rows = conn.execute('SELECT * FROM tasks WHERE batch_id=? ORDER BY created,id', (batch_id,)).fetchall()
+    jobs._relaunch_pending(relaunch)
     if not rows:
         raise TaskError('找不到该批次。')
     tasks = []
     for row in rows:
         task = {k: row[k] for k in ('id', 'title', 'status', 'progress', 'session_id', 'error')}
         task.update({k:row[k] for k in ('workflow_id','logical_task_id') if k in row.keys()})
+        raw_result=row['result_json'] if 'result_json' in row.keys() else None
+        try: structured=json.loads(raw_result) if raw_result else None
+        except (ValueError,TypeError): structured=None
+        unresolved=(structured or {}).get('unresolved') or []
+        if unresolved:
+            task['unresolved']=unresolved
         if include_results:
-            raw_result=row['result_json'] if 'result_json' in row.keys() else None
-            try: task['structured_result']=json.loads(raw_result) if raw_result else None
-            except (ValueError,TypeError): task['structured_result']=None
+            task['structured_result']=structured
             task['final'] = (row['final'] or '')[:6000] or None
             task['result_truncated'] = len(row['final'] or '') > 6000
         tasks.append(task)
@@ -53,12 +58,13 @@ def batch_status(jobs, batch_id, include_results=False):
 def batch_notices(jobs):
     # Include ongoing batches and recent finished ones so a short batch is not missed between polls.
     with jobs.db() as conn:
-        jobs.reconcile(conn)
+        relaunch = jobs.reconcile(conn)
         rows = conn.execute('''SELECT batch_id,id,title,status,finished,progress,final,error,result_json FROM tasks WHERE batch_id IN (
             SELECT batch_id FROM tasks WHERE batch_id IS NOT NULL
               AND (status IN ('queued','running','cancelling') OR finished>=?)
             GROUP BY batch_id ORDER BY MAX(created) DESC LIMIT 30)
             ORDER BY created,id''', (time.time() - 600,)).fetchall()
+    jobs._relaunch_pending(relaunch)
     groups = {}
     for row in rows:
         groups.setdefault(row['batch_id'], []).append(row)
@@ -144,9 +150,10 @@ def diagnostic(jobs, cwd=None):
     login_code, _ = probe([exe, 'login', 'status']) if exe else (None, '')
     try:
         with jobs.db() as conn:
-            jobs.reconcile(conn)
+            relaunch = jobs.reconcile(conn)
             db_ok = conn.execute('PRAGMA quick_check(1)').fetchone()[0] == 'ok'
             counts = {r['status']: r['n'] for r in conn.execute('SELECT status, count(*) n FROM tasks GROUP BY status')}
+        jobs._relaunch_pending(relaunch)
     except (OSError, sqlite3.Error):
         db_ok, counts, limit = False, {}, None
     else:
